@@ -68,6 +68,7 @@ class ProviderResult(BaseModel):
 class SavedAnalysis(ProviderResult):
     job_id: int | None = None
     job_version: int | None = None
+    resume_text: str | None = None
     candidate_name: str = Field(default="", max_length=120)
     analysis_id: UUID
     score_percent: float
@@ -144,6 +145,7 @@ def create_saved_analysis(payload: AnalysisInput, owner_id: int | None, *, job_i
         analysis_id=uuid4(),
         job_id=job_id,
         job_version=job_version,
+        resume_text=payload.resume_text if job_id is not None else None,
         candidate_name=payload.candidate_name.strip(),
         criteria=payload.criteria,
         score_percent=weighted_percentage(

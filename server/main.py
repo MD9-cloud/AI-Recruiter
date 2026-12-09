@@ -497,6 +497,52 @@ def analyze_hr_job(job_id: int, payload: JobAnalysisInput, user: HR):
     return saved.create_saved_analysis(analysis, user["id"], job_id=job_id, job_version=job["version"])
 
 
+@app.get("/api/hr/jobs/{job_id}/candidates")
+def hr_job_candidates(job_id: int, user: HR):
+    with connect() as db:
+        job = job_for(db, job_id, user)
+        rows = db.execute(
+            """
+            SELECT a.id AS analysis_id,
+                   COALESCE(json_extract(a.result, '$.candidate_name'), '') AS candidate_name,
+                   json_extract(a.result, '$.score_percent') AS score_percent,
+                   json_array_length(a.result, '$.unconfirmed_required') AS missing_required,
+                   CASE WHEN json_extract(a.result, '$.job_version') = ?
+                        THEN 'ready' ELSE 'outdated' END AS status,
+                   COALESCE(d.decision, 'Не рассмотрен') AS decision,
+                   COALESCE(d.note, '') AS note
+              FROM demo_analyses a
+              LEFT JOIN hr_analysis_decisions d ON d.analysis_id = a.id
+             WHERE a.owner_id = ? AND json_extract(a.result, '$.job_id') = ?
+             ORDER BY a.rowid DESC
+            """,
+            (job["version"], user["id"], job_id),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.put("/api/hr/jobs/{job_id}/candidates/{analysis_id}/decision")
+def save_hr_analysis_decision(job_id: int, analysis_id: UUID, payload: Decision, user: HR):
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job_for(db, job_id, user)
+        analysis = db.execute(
+            "SELECT 1 FROM demo_analyses WHERE id=? AND owner_id=? AND json_extract(result, '$.job_id')=?",
+            (str(analysis_id), user["id"], job_id),
+        ).fetchone()
+        if analysis is None:
+            not_found()
+        db.execute(
+            """
+            INSERT INTO hr_analysis_decisions (analysis_id, decision, note)
+            VALUES (?, ?, ?)
+            ON CONFLICT(analysis_id) DO UPDATE SET decision=excluded.decision, note=excluded.note
+            """,
+            (str(analysis_id), payload.decision, payload.note),
+        )
+    return payload
+
+
 @app.get("/api/hr/analyses", response_model=list[saved.AnalysisHistoryItem])
 def hr_history(user: HR):
     return saved.analysis_history_for(user["id"])

@@ -7,6 +7,7 @@ import 'dart:html' as web;
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import 'candidates_screen.dart';
 import 'jobs_screen.dart';
 
 const _apiBase = String.fromEnvironment(
@@ -646,6 +647,24 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                   },
             child: const Text('Вакансии'),
           ),
+          if (_selectedJob case final job?)
+            TextButton(
+              onPressed: _loading
+                  ? null
+                  : () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => CandidatesScreen(
+                          apiBase: _apiBase,
+                          token: widget.token,
+                          jobId: job['id'] as int,
+                          jobTitle: job['title'] as String,
+                          resultBuilder: (result) =>
+                              _AnalysisResult(result: result),
+                        ),
+                      ),
+                    ),
+              child: const Text('Кандидаты'),
+            ),
           if (widget.onLogout != null)
             TextButton(onPressed: widget.onLogout, child: const Text('Выйти')),
         ],

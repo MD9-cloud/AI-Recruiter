@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS demo_analyses (
     id TEXT PRIMARY KEY NOT NULL,
     result TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hr_analysis_decisions (
+    analysis_id TEXT PRIMARY KEY NOT NULL REFERENCES demo_analyses(id) ON DELETE CASCADE,
+    decision TEXT NOT NULL,
+    note TEXT NOT NULL
+);
 """
 
 SEED = [
