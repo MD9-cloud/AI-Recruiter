@@ -6,6 +6,8 @@ import 'dart:html' as web;
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import 'workspace_heading.dart';
+
 class JobsScreen extends StatefulWidget {
   const JobsScreen({super.key, required this.apiBase, required this.token});
 
@@ -289,25 +291,34 @@ class _JobsScreenState extends State<JobsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Вакансии')),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 700),
           child: ListView(
             padding: const EdgeInsets.all(24),
             children: [
+              const WorkspaceHeading(title: 'Вакансии'),
+              const SizedBox(height: 24),
               if (_busy) const LinearProgressIndicator(),
               Text(
                 'Сохранённые вакансии',
                 style: Theme.of(context).textTheme.titleLarge,
               ),
               if (_jobs.isEmpty && !_busy) const Text('Вакансий пока нет.'),
+              if (_jobs.isNotEmpty) const SizedBox(height: 12),
               for (final job in _jobs)
-                ListTile(
-                  title: Text(job['title'] as String),
-                  subtitle: Text("Версия ${job['version']}"),
-                  selected: job['id'] == _selected?['id'],
-                  onTap: _busy ? null : () => _select(job),
+                Card.outlined(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  color: Theme.of(context).colorScheme.surface,
+                  clipBehavior: Clip.antiAlias,
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                    title: Text(job['title'] as String),
+                    subtitle: Text("Версия ${job['version']}"),
+                    selected: job['id'] == _selected?['id'],
+                    selectedTileColor: const Color(0xFFE7F4F1),
+                    onTap: _busy ? null : () => _select(job),
+                  ),
                 ),
               Align(
                 alignment: Alignment.centerLeft,
@@ -348,18 +359,31 @@ class _JobsScreenState extends State<JobsScreen> {
                   border: OutlineInputBorder(),
                 ),
               ),
+              const SizedBox(height: 24),
               Text(
                 'Критерии вакансии',
                 style: Theme.of(context).textTheme.titleLarge,
               ),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: OutlinedButton.icon(
-                  onPressed: _busy ? null : _suggestCriteria,
-                  icon: const Icon(Icons.auto_awesome),
-                  label: const Text('Предложить критерии с ИИ'),
-                ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _busy || _criteria.length >= 50
+                        ? null
+                        : () => _editCriterion(),
+                    icon: const Icon(Icons.add),
+                    label: const Text('Добавить критерий'),
+                  ),
+                  TextButton.icon(
+                    onPressed: _busy ? null : _suggestCriteria,
+                    icon: const Icon(Icons.auto_awesome),
+                    label: const Text('Предложить критерии с ИИ'),
+                  ),
+                ],
               ),
+              if (_criteria.isNotEmpty) const SizedBox(height: 8),
               for (final (index, criterion) in _criteria.indexed)
                 ListTile(
                   title: Text(criterion['text'] as String),
@@ -378,30 +402,39 @@ class _JobsScreenState extends State<JobsScreen> {
                     icon: const Icon(Icons.close),
                   ),
                 ),
-              TextButton.icon(
-                onPressed: _busy || _criteria.length >= 50
-                    ? null
-                    : () => _editCriterion(),
-                icon: const Icon(Icons.add),
-                label: const Text('Добавить критерий'),
-              ),
-              if (_selected != null && (_dirty || _criteria.isEmpty))
+              const SizedBox(height: 24),
+              if (_error case final error?) ...[
+                Text(
+                  error,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+                const SizedBox(height: 8),
+              ] else if (_selected == null || _dirty || _criteria.isEmpty) ...[
                 Text(
                   _criteria.isEmpty
-                      ? 'Добавьте критерий для анализа.'
-                      : 'Сохраните изменения перед выбором.',
+                      ? 'Добавьте критерий, чтобы запустить анализ.'
+                      : 'Сохраните вакансию, чтобы запустить анализ.',
                 ),
-              OutlinedButton(
-                onPressed:
-                    _busy || _dirty || _selected == null || _criteria.isEmpty
-                    ? null
-                    : () => Navigator.pop(context, _selected),
-                child: const Text('Анализировать по этой вакансии'),
-              ),
-              if (_error case final error?) Text(error),
-              FilledButton(
-                onPressed: _busy ? null : _save,
-                child: const Text('Сохранить вакансию'),
+                const SizedBox(height: 8),
+              ],
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  if (!_dirty && _selected != null && _criteria.isNotEmpty)
+                    OutlinedButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => Navigator.pop(context, _selected),
+                      icon: const Icon(Icons.arrow_forward),
+                      label: const Text('К анализу резюме'),
+                    ),
+                  FilledButton.icon(
+                    onPressed: _busy ? null : _save,
+                    icon: const Icon(Icons.save_outlined),
+                    label: const Text('Сохранить вакансию'),
+                  ),
+                ],
               ),
             ],
           ),

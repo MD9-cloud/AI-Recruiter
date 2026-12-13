@@ -21,9 +21,33 @@ const _statusLabels = {
   'unconfirmed': 'Не подтверждено',
 };
 
-void main() => runApp(
-  const MaterialApp(debugShowCheckedModeBanner: false, home: _SignIn()),
-);
+void main() {
+  final colors = ColorScheme.fromSeed(
+    seedColor: const Color(0xFF087F75),
+    primary: const Color(0xFF006B60),
+    surface: Colors.white,
+  );
+  runApp(
+    MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: colors,
+        scaffoldBackgroundColor: const Color(0xFFF3F7F6),
+        appBarTheme: AppBarTheme(
+          backgroundColor: colors.surface,
+          foregroundColor: colors.onSurface,
+          surfaceTintColor: Colors.transparent,
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: colors.surface,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+        ),
+      ),
+      home: const _SignIn(),
+    ),
+  );
+}
 
 class _SignIn extends StatefulWidget {
   const _SignIn();
@@ -39,6 +63,7 @@ class _SignInState extends State<_SignIn> {
   String? _role;
   String? _error;
   bool _busy = false;
+  bool _showPassword = false;
 
   @override
   void dispose() {
@@ -129,33 +154,127 @@ class _SignInState extends State<_SignIn> {
     if (_role == 'admin') {
       return _AdminScreen(token: _token!, onLogout: _busy ? null : _logout);
     }
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('ИИ-Рекрутер')),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 400),
-          child: ListView(
-            shrinkWrap: true,
-            padding: const EdgeInsets.all(24),
-            children: [
-              TextField(
-                controller: _login,
-                decoration: const InputDecoration(labelText: 'Логин'),
+      body: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFFDCEFEA), Color(0xFFF6F8F7), Color(0xFFE2EEEC)],
+          ),
+        ),
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 432),
+                child: Card(
+                  margin: EdgeInsets.zero,
+                  color: colors.surface,
+                  elevation: 3,
+                  shadowColor: const Color(0x24405E55),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(24),
+                    side: BorderSide(color: colors.outlineVariant),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.all(28),
+                    child: AutofillGroup(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFDFF2ED),
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: Icon(
+                                  Icons.badge_outlined,
+                                  color: colors.primary,
+                                  size: 26,
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 20),
+                          Text(
+                            'ИИ-Рекрутер',
+                            style: theme.textTheme.headlineSmall?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Вход в рабочий кабинет',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 24),
+                          TextField(
+                            controller: _login,
+                            autofillHints: const [AutofillHints.username],
+                            textInputAction: TextInputAction.next,
+                            decoration: const InputDecoration(
+                              labelText: 'Логин',
+                              prefixIcon: Icon(Icons.person_outline),
+                            ),
+                          ),
+                          const SizedBox(height: 16),
+                          TextField(
+                            controller: _password,
+                            autofillHints: const [AutofillHints.password],
+                            obscureText: !_showPassword,
+                            decoration: InputDecoration(
+                              labelText: 'Пароль',
+                              prefixIcon: const Icon(Icons.lock_outline),
+                              suffixIcon: IconButton(
+                                tooltip: _showPassword
+                                    ? 'Скрыть пароль'
+                                    : 'Показать пароль',
+                                onPressed: () => setState(
+                                  () => _showPassword = !_showPassword,
+                                ),
+                                icon: Icon(
+                                  _showPassword
+                                      ? Icons.visibility_off_outlined
+                                      : Icons.visibility_outlined,
+                                ),
+                              ),
+                            ),
+                            onSubmitted: (_) => _submit(),
+                          ),
+                          if (_error case final error?) ...[
+                            const SizedBox(height: 12),
+                            Text(error, style: TextStyle(color: colors.error)),
+                          ],
+                          const SizedBox(height: 24),
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size.fromHeight(48),
+                            ),
+                            onPressed: _busy ? null : _submit,
+                            child: Text(_busy ? 'Вход…' : 'Войти'),
+                          ),
+                          if (_busy) ...[
+                            const SizedBox(height: 12),
+                            const LinearProgressIndicator(),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
-              TextField(
-                controller: _password,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: 'Пароль'),
-                onSubmitted: (_) => _submit(),
-              ),
-              const SizedBox(height: 16),
-              if (_error case final error?) Text(error),
-              FilledButton(
-                onPressed: _busy ? null : _submit,
-                child: const Text('Войти'),
-              ),
-              if (_busy) const LinearProgressIndicator(),
-            ],
+            ),
           ),
         ),
       ),
@@ -279,18 +398,28 @@ class _AdminScreenState extends State<_AdminScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Управление пользователями'),
-        actions: [
-          TextButton(onPressed: widget.onLogout, child: const Text('Выйти')),
-        ],
-      ),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 620),
           child: ListView(
             padding: const EdgeInsets.all(24),
             children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Управление пользователями',
+                      style: Theme.of(context).textTheme.headlineSmall
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: widget.onLogout,
+                    child: const Text('Выйти'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
               TextField(
                 controller: _login,
                 maxLength: 100,
@@ -533,12 +662,105 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
         selectedJob != null &&
         (selectedJob['criteria'] as List).isNotEmpty;
     final wide = MediaQuery.sizeOf(context).width >= 820;
+    final actions = <Widget>[
+      if (!wide)
+        Builder(
+          builder: (context) => TextButton.icon(
+            onPressed: () => Scaffold.of(context).openDrawer(),
+            icon: const Icon(Icons.history),
+            label: const Text('История'),
+          ),
+        ),
+      OutlinedButton.icon(
+        icon: const Icon(Icons.work_outline),
+        onPressed: _loading
+            ? null
+            : () async {
+                final job = await Navigator.of(context).push(
+                  MaterialPageRoute<Map<String, dynamic>>(
+                    builder: (_) =>
+                        JobsScreen(apiBase: _apiBase, token: widget.token),
+                  ),
+                );
+                if (!mounted) return;
+                final refreshedJobs = _loadJobs();
+                final previousJob = _selectedJob;
+                setState(() {
+                  _jobs = refreshedJobs;
+                  if (job != null) {
+                    _selectedJob = job;
+                    _batchResults.clear();
+                    _result = null;
+                    _error = null;
+                  }
+                });
+                if (job != null || previousJob == null) return;
+                try {
+                  final jobs = await refreshedJobs;
+                  if (!mounted || !identical(_selectedJob, previousJob)) {
+                    return;
+                  }
+                  final updated = jobs
+                      .where((item) => item['id'] == previousJob['id'])
+                      .firstOrNull;
+                  setState(() {
+                    _selectedJob = updated;
+                    if (updated?['version'] != previousJob['version']) {
+                      _batchResults.clear();
+                      _result = null;
+                    }
+                  });
+                } on Exception {
+                  // The vacancy list already shows a retry action.
+                }
+              },
+        label: const Text('Вакансии'),
+      ),
+      if (_selectedJob case final job?)
+        OutlinedButton.icon(
+          icon: const Icon(Icons.people_outline),
+          onPressed: _loading
+              ? null
+              : () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => CandidatesScreen(
+                      apiBase: _apiBase,
+                      token: widget.token,
+                      jobId: job['id'] as int,
+                      jobTitle: job['title'] as String,
+                      resultBuilder: (result) =>
+                          _AnalysisResult(result: result),
+                    ),
+                  ),
+                ),
+          label: const Text('Кандидаты'),
+        ),
+    ];
     final form = Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 640),
+        constraints: const BoxConstraints(maxWidth: 720),
         child: ListView(
           padding: const EdgeInsets.all(24),
           children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Анализ резюме',
+                    style: Theme.of(context).textTheme.headlineSmall
+                        ?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                if (widget.onLogout != null)
+                  TextButton(
+                    onPressed: widget.onLogout,
+                    child: const Text('Выйти'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 4, children: actions),
+            const SizedBox(height: 16),
             FutureBuilder(
               future: _jobs,
               builder: (context, snapshot) {
@@ -601,39 +823,42 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
             const SizedBox(height: 12),
             if (multipleResumes) ...[
               for (final (index, file) in _selectedResumeFiles.indexed)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: const Icon(Icons.description_outlined),
-                  title: Text(file.name),
-                  subtitle: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(_batchResults[file]?.label ?? 'Ожидает запуска'),
-                      if (_batchResults[file]?.analysisId case final id?) ...[
-                        SelectableText('ID: $id'),
-                        TextButton(
-                          onPressed: _loading
-                              ? null
-                              : () {
-                                  _id.text = id;
-                                  _request(create: false);
-                                },
-                          child: const Text('Открыть анализ'),
-                        ),
+                Card.outlined(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                    leading: const Icon(Icons.description_outlined),
+                    title: Text(file.name),
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(_batchResults[file]?.label ?? 'Ожидает запуска'),
+                        if (_batchResults[file]?.analysisId case final id?) ...[
+                          SelectableText('ID: $id'),
+                          TextButton(
+                            onPressed: _loading
+                                ? null
+                                : () {
+                                    _id.text = id;
+                                    _request(create: false);
+                                  },
+                            child: const Text('Открыть анализ'),
+                          ),
+                        ],
                       ],
-                    ],
-                  ),
-                  trailing: IconButton(
-                    tooltip: 'Убрать ${file.name} из списка',
-                    onPressed: _loading
-                        ? null
-                        : () => setState(() {
-                            _selectedResumeFiles.removeAt(index);
-                            _resumeDrafts.remove(file);
-                            _batchResults.remove(file);
-                            _error = null;
-                          }),
-                    icon: const Icon(Icons.close),
+                    ),
+                    trailing: IconButton(
+                      tooltip: 'Убрать ${file.name} из списка',
+                      onPressed: _loading
+                          ? null
+                          : () => setState(() {
+                              _selectedResumeFiles.removeAt(index);
+                              _resumeDrafts.remove(file);
+                              _batchResults.remove(file);
+                              _error = null;
+                            }),
+                      icon: const Icon(Icons.close),
+                    ),
                   ),
                 ),
               FilledButton(
@@ -727,75 +952,6 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
       ),
     );
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('ИИ-Рекрутер'),
-        actions: [
-          TextButton(
-            onPressed: _loading
-                ? null
-                : () async {
-                    final job = await Navigator.of(context).push(
-                      MaterialPageRoute<Map<String, dynamic>>(
-                        builder: (_) =>
-                            JobsScreen(apiBase: _apiBase, token: widget.token),
-                      ),
-                    );
-                    if (!mounted) return;
-                    final refreshedJobs = _loadJobs();
-                    final previousJob = _selectedJob;
-                    setState(() {
-                      _jobs = refreshedJobs;
-                      if (job != null) {
-                        _selectedJob = job;
-                        _batchResults.clear();
-                        _result = null;
-                        _error = null;
-                      }
-                    });
-                    if (job != null || previousJob == null) return;
-                    try {
-                      final jobs = await refreshedJobs;
-                      if (!mounted || !identical(_selectedJob, previousJob)) {
-                        return;
-                      }
-                      final updated = jobs
-                          .where((item) => item['id'] == previousJob['id'])
-                          .firstOrNull;
-                      setState(() {
-                        _selectedJob = updated;
-                        if (updated?['version'] != previousJob['version']) {
-                          _batchResults.clear();
-                          _result = null;
-                        }
-                      });
-                    } on Exception {
-                      // The vacancy list already shows a retry action.
-                    }
-                  },
-            child: const Text('Вакансии'),
-          ),
-          if (_selectedJob case final job?)
-            TextButton(
-              onPressed: _loading
-                  ? null
-                  : () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => CandidatesScreen(
-                          apiBase: _apiBase,
-                          token: widget.token,
-                          jobId: job['id'] as int,
-                          jobTitle: job['title'] as String,
-                          resultBuilder: (result) =>
-                              _AnalysisResult(result: result),
-                        ),
-                      ),
-                    ),
-              child: const Text('Кандидаты'),
-            ),
-          if (widget.onLogout != null)
-            TextButton(onPressed: widget.onLogout, child: const Text('Выйти')),
-        ],
-      ),
       drawer: wide ? null : Drawer(child: _historyPanel(closeOnSelect: true)),
       body: Row(
         children: [
@@ -1069,7 +1225,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
       builder: (context) {
         final colors = Theme.of(context).colorScheme;
         return ColoredBox(
-          color: colors.surfaceContainerLow,
+          color: colors.surface,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -1187,34 +1343,30 @@ class _AnalysisResult extends StatelessWidget {
       < 70 => 'Среднее подтверждённое соответствие',
       _ => 'Высокое подтверждённое соответствие',
     };
+    final scoreColor = switch (score) {
+      < 40 => const Color(0xFFAA3546),
+      < 70 => const Color(0xFF8A5500),
+      _ => const Color(0xFF006B60),
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const SizedBox(height: 24),
         Text(
           '${score % 1 == 0 ? score.toStringAsFixed(0) : score.toString()}%',
-          style: Theme.of(context).textTheme.headlineMedium,
+          style: Theme.of(context).textTheme.headlineMedium
+              ?.copyWith(color: scoreColor, fontWeight: FontWeight.w700),
         ),
         Text(scoreLabel),
         const SizedBox(height: 8),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(4),
-          ),
-          child: ShaderMask(
-            blendMode: BlendMode.srcIn,
-            shaderCallback: (bounds) => const LinearGradient(
-              colors: [Color(0xFFDC2626), Color(0xFF2563EB)],
-            ).createShader(bounds),
-            child: LinearProgressIndicator(
-              value: (score / 100).clamp(0.0, 1.0).toDouble(),
-              color: Colors.white,
-              backgroundColor: Colors.transparent,
-              minHeight: 8,
-              borderRadius: BorderRadius.circular(4),
-            ),
-          ),
+        LinearProgressIndicator(
+          value: (score / 100).clamp(0.0, 1.0).toDouble(),
+          color: scoreColor,
+          backgroundColor: Theme.of(context)
+              .colorScheme
+              .surfaceContainerHighest,
+          minHeight: 8,
+          borderRadius: BorderRadius.circular(4),
         ),
         const SizedBox(height: 16),
         for (final row in rows)

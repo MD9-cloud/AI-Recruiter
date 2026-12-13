@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import 'workspace_heading.dart';
+
 const _decisions = [
   'Не рассмотрен',
   'Пригласить',
@@ -128,114 +130,153 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text('Кандидаты · ${widget.jobTitle}')),
     body: Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 820),
-        child: FutureBuilder(
-          future: _candidates,
-          builder: (context, snapshot) {
-            if (snapshot.connectionState != ConnectionState.done) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            if (snapshot.hasError) {
-              return Center(
-                child: TextButton(
-                  onPressed: () => setState(() => _candidates = _load()),
-                  child: const Text('Не удалось загрузить список. Повторить'),
-                ),
-              );
-            }
-            final all = snapshot.data!;
-            final rows =
-                all
-                    .where(
-                      (row) =>
-                          (_decision == null || row['decision'] == _decision) &&
-                          (_status == null || row['status'] == _status),
-                    )
-                    .toList()
-                  ..sort((a, b) {
-                    final order = (a['score_percent'] as num).compareTo(
-                      b['score_percent'] as num,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+              child: WorkspaceHeading(
+                title: 'Кандидаты',
+                subtitle: widget.jobTitle,
+              ),
+            ),
+            Expanded(
+              child: FutureBuilder(
+                future: _candidates,
+                builder: (context, snapshot) {
+                  if (snapshot.connectionState != ConnectionState.done) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  if (snapshot.hasError) {
+                    return Center(
+                      child: TextButton(
+                        onPressed: () => setState(() => _candidates = _load()),
+                        child: const Text(
+                          'Не удалось загрузить список. Повторить',
+                        ),
+                      ),
                     );
-                    return _highestFirst ? -order : order;
-                  });
-            return ListView(
-              padding: const EdgeInsets.all(24),
-              children: [
-                Wrap(
-                  spacing: 16,
-                  children: [
-                    DropdownButton<String>(
-                      value: _status ?? '',
-                      items: [
-                        const DropdownMenuItem(
-                          value: '',
-                          child: Text('Все статусы'),
-                        ),
-                        for (final entry in _statuses.entries)
-                          DropdownMenuItem(
-                            value: entry.key,
-                            child: Text(entry.value),
+                  }
+                  final all = snapshot.data!;
+                  final rows =
+                      all
+                          .where(
+                            (row) =>
+                                (_decision == null ||
+                                    row['decision'] == _decision) &&
+                                (_status == null || row['status'] == _status),
+                          )
+                          .toList()
+                        ..sort((a, b) {
+                          final order = (a['score_percent'] as num).compareTo(
+                            b['score_percent'] as num,
+                          );
+                          return _highestFirst ? -order : order;
+                        });
+                  return ListView(
+                    padding: const EdgeInsets.all(24),
+                    children: [
+                      Wrap(
+                        spacing: 16,
+                        children: [
+                          DropdownButton<String>(
+                            value: _status ?? '',
+                            items: [
+                              const DropdownMenuItem(
+                                value: '',
+                                child: Text('Все статусы'),
+                              ),
+                              for (final entry in _statuses.entries)
+                                DropdownMenuItem(
+                                  value: entry.key,
+                                  child: Text(entry.value),
+                                ),
+                            ],
+                            onChanged: (value) => setState(
+                              () => _status = value == '' ? null : value,
+                            ),
                           ),
-                      ],
-                      onChanged: (value) =>
-                          setState(() => _status = value == '' ? null : value),
-                    ),
-                    DropdownButton<String>(
-                      value: _decision ?? '',
-                      items: [
-                        const DropdownMenuItem(
-                          value: '',
-                          child: Text('Все решения'),
+                          DropdownButton<String>(
+                            value: _decision ?? '',
+                            items: [
+                              const DropdownMenuItem(
+                                value: '',
+                                child: Text('Все решения'),
+                              ),
+                              for (final item in _decisions)
+                                DropdownMenuItem(
+                                  value: item,
+                                  child: Text(item),
+                                ),
+                            ],
+                            onChanged: (value) => setState(
+                              () => _decision = value == '' ? null : value,
+                            ),
+                          ),
+                          TextButton.icon(
+                            onPressed: () =>
+                                setState(() => _highestFirst = !_highestFirst),
+                            icon: Icon(
+                              _highestFirst
+                                  ? Icons.arrow_downward
+                                  : Icons.arrow_upward,
+                            ),
+                            label: Text(
+                              _highestFirst
+                                  ? 'Сначала высокий процент'
+                                  : 'Сначала низкий процент',
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (rows.isEmpty)
+                        Text(
+                          all.isEmpty
+                              ? 'По этой вакансии пока нет анализов.'
+                              : 'По фильтрам ничего не найдено.',
                         ),
-                        for (final item in _decisions)
-                          DropdownMenuItem(value: item, child: Text(item)),
-                      ],
-                      onChanged: (value) => setState(
-                        () => _decision = value == '' ? null : value,
-                      ),
-                    ),
-                    TextButton.icon(
-                      onPressed: () =>
-                          setState(() => _highestFirst = !_highestFirst),
-                      icon: Icon(
-                        _highestFirst
-                            ? Icons.arrow_downward
-                            : Icons.arrow_upward,
-                      ),
-                      label: Text(
-                        _highestFirst
-                            ? 'Сначала высокий процент'
-                            : 'Сначала низкий процент',
-                      ),
-                    ),
-                  ],
-                ),
-                if (rows.isEmpty)
-                  Text(
-                    all.isEmpty
-                        ? 'По этой вакансии пока нет анализов.'
-                        : 'По фильтрам ничего не найдено.',
-                  ),
-                for (final row in rows)
-                  ListTile(
-                    title: Text(_candidateName(row)),
-                    subtitle: Text(
-                      "${_statuses[row['status']]} · ${row['decision']}\n"
-                      "Не подтверждено обязательных: ${row['missing_required'] ?? 0}",
-                    ),
-                    trailing: Text("${row['score_percent']}%"),
-                    onTap: () => _open(row),
-                  ),
-              ],
-            );
-          },
+                      if (rows.isNotEmpty) const SizedBox(height: 12),
+                      for (final row in rows) _candidateTile(context, row),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ],
         ),
       ),
     ),
   );
+  Widget _candidateTile(BuildContext context, Map<String, dynamic> row) {
+    final score = row['score_percent'] as num;
+    final (background, accent) = switch (score) {
+      < 40 => (const Color(0xFFFFF1F2), const Color(0xFFAA3546)),
+      < 70 => (const Color(0xFFFFF7E8), const Color(0xFF8A5500)),
+      _ => (const Color(0xFFEAF7EF), const Color(0xFF146346)),
+    };
+    final percent = score % 1 == 0 ? score.toInt() : score;
+    return Card.outlined(
+      margin: const EdgeInsets.only(bottom: 10),
+      color: background,
+      clipBehavior: Clip.antiAlias,
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+        title: Text(_candidateName(row)),
+        subtitle: Text(
+          "${_statuses[row['status']]} · ${row['decision']}\n"
+          "Не подтверждено обязательных: ${row['missing_required'] ?? 0}",
+        ),
+        trailing: Text(
+          '$percent%',
+          style: Theme.of(context).textTheme.titleMedium
+              ?.copyWith(color: accent, fontWeight: FontWeight.w700),
+        ),
+        onTap: () => _open(row),
+      ),
+    );
+  }
 }
 
 String _candidateName(Map<String, dynamic> row) {
@@ -310,101 +351,112 @@ class _CandidateDetailsState extends State<_CandidateDetails> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text(_candidateName(widget.candidate))),
     body: Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 760),
-        child: FutureBuilder(
-          future: _result,
-          builder: (context, snapshot) {
-            if (snapshot.connectionState != ConnectionState.done) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            if (snapshot.hasError) {
-              return Center(
-                child: TextButton(
-                  onPressed: () =>
-                      setState(() => _result = widget.loadResult()),
-                  child: const Text('Не удалось открыть анализ. Повторить'),
-                ),
-              );
-            }
-            final result = snapshot.data!;
-            return ListView(
-              padding: const EdgeInsets.all(24),
-              children: [
-                Text(_statuses[widget.candidate['status']]!),
-                DropdownButton<String>(
-                  value: _decision,
-                  items: [
-                    for (final item in _decisions)
-                      DropdownMenuItem(value: item, child: Text(item)),
-                  ],
-                  onChanged: _saving
-                      ? null
-                      : (value) => setState(() {
-                          _decision = value!;
-                          _saved = false;
-                          _error = null;
-                        }),
-                ),
-                TextField(
-                  controller: _note,
-                  readOnly: _saving,
-                  onChanged: (_) {
-                    if (_saved || _error != null) {
-                      setState(() {
-                        _saved = false;
-                        _error = null;
-                      });
-                    }
-                  },
-                  maxLength: 3000,
-                  minLines: 2,
-                  maxLines: 5,
-                  decoration: const InputDecoration(
-                    labelText: 'Комментарий HR',
-                  ),
-                ),
-                if (_error case final error?) Text(error),
-                if (_saved) const Text('Решение сохранено'),
-                FilledButton(
-                  onPressed: _saving ? null : _save,
-                  child: const Text('Сохранить решение'),
-                ),
-                widget.resultBuilder(result),
-                for (final section in {
-                  'matches': 'Совпадения',
-                  'gaps': 'Пробелы',
-                  'questions': 'Вопросы',
-                }.entries)
-                  if (result[section.key] case final List items
-                      when items.isNotEmpty)
-                    ExpansionTile(
-                      title: Text(section.value),
-                      children: [
-                        for (final item in items)
-                          ListTile(title: Text(item as String)),
-                      ],
-                    ),
-                if (result['summary'] case final String summary)
-                  ListTile(
-                    title: const Text('Вывод анализа'),
-                    subtitle: Text(summary),
-                  ),
-                if (result['resume_text'] case final String resume)
-                  ExpansionTile(
-                    title: const Text('Текст резюме'),
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: SelectableText(resume),
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+              child: WorkspaceHeading(title: _candidateName(widget.candidate)),
+            ),
+            Expanded(
+              child: FutureBuilder(
+                future: _result,
+                builder: (context, snapshot) {
+                  if (snapshot.connectionState != ConnectionState.done) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  if (snapshot.hasError) {
+                    return Center(
+                      child: TextButton(
+                        onPressed: () =>
+                            setState(() => _result = widget.loadResult()),
+                        child: const Text(
+                          'Не удалось открыть анализ. Повторить',
+                        ),
                       ),
+                    );
+                  }
+                  final result = snapshot.data!;
+                  return ListView(
+                    padding: const EdgeInsets.all(24),
+                    children: [
+                      Text(_statuses[widget.candidate['status']]!),
+                      DropdownButton<String>(
+                        value: _decision,
+                        items: [
+                          for (final item in _decisions)
+                            DropdownMenuItem(value: item, child: Text(item)),
+                        ],
+                        onChanged: _saving
+                            ? null
+                            : (value) => setState(() {
+                                _decision = value!;
+                                _saved = false;
+                                _error = null;
+                              }),
+                      ),
+                      TextField(
+                        controller: _note,
+                        readOnly: _saving,
+                        onChanged: (_) {
+                          if (_saved || _error != null) {
+                            setState(() {
+                              _saved = false;
+                              _error = null;
+                            });
+                          }
+                        },
+                        maxLength: 3000,
+                        minLines: 2,
+                        maxLines: 5,
+                        decoration: const InputDecoration(
+                          labelText: 'Комментарий HR',
+                        ),
+                      ),
+                      if (_error case final error?) Text(error),
+                      if (_saved) const Text('Решение сохранено'),
+                      FilledButton(
+                        onPressed: _saving ? null : _save,
+                        child: const Text('Сохранить решение'),
+                      ),
+                      widget.resultBuilder(result),
+                      for (final section in {
+                        'matches': 'Совпадения',
+                        'gaps': 'Пробелы',
+                        'questions': 'Вопросы',
+                      }.entries)
+                        if (result[section.key] case final List items
+                            when items.isNotEmpty)
+                          ExpansionTile(
+                            title: Text(section.value),
+                            children: [
+                              for (final item in items)
+                                ListTile(title: Text(item as String)),
+                            ],
+                          ),
+                      if (result['summary'] case final String summary)
+                        ListTile(
+                          title: const Text('Вывод анализа'),
+                          subtitle: Text(summary),
+                        ),
+                      if (result['resume_text'] case final String resume)
+                        ExpansionTile(
+                          title: const Text('Текст резюме'),
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: SelectableText(resume),
+                            ),
+                          ],
+                        ),
                     ],
-                  ),
-              ],
-            );
-          },
+                  );
+                },
+              ),
+            ),
+          ],
         ),
       ),
     ),
