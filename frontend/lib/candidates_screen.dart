@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -19,6 +20,7 @@ class CandidatesScreen extends StatefulWidget {
     required this.jobId,
     required this.jobTitle,
     required this.resultBuilder,
+    this.client,
   });
 
   final String apiBase;
@@ -26,12 +28,14 @@ class CandidatesScreen extends StatefulWidget {
   final int jobId;
   final String jobTitle;
   final Widget Function(Map<String, dynamic>) resultBuilder;
+  final http.Client? client;
 
   @override
   State<CandidatesScreen> createState() => _CandidatesScreenState();
 }
 
 class _CandidatesScreenState extends State<CandidatesScreen> {
+  late final _client = widget.client ?? http.Client();
   late Future<List<Map<String, dynamic>>> _candidates;
   String? _decision;
   String? _status;
@@ -45,30 +49,48 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
     _candidates = _load();
   }
 
+  @override
+  void dispose() {
+    if (widget.client == null) _client.close();
+    super.dispose();
+  }
+
   Future<dynamic> _request(String path, {Map<String, dynamic>? update}) async {
     final url = Uri.parse('${widget.apiBase}/api/$path');
     final headers = {'Authorization': 'Bearer ${widget.token}'};
     final response =
         await (update == null
-                ? http.get(url, headers: headers)
-                : http.put(
+                ? _client.get(url, headers: headers)
+                : _client.put(
                     url,
                     headers: {...headers, 'Content-Type': 'application/json'},
                     body: jsonEncode(update),
                   ))
             .timeout(const Duration(seconds: 15));
+    final body = utf8.decode(response.bodyBytes);
     if (response.statusCode != 200) {
-      throw const FormatException('Не удалось выполнить запрос к серверу.');
+      Object? detail;
+      try {
+        final data = jsonDecode(body);
+        if (data is Map) detail = data['detail'];
+      } on FormatException {
+        // A proxy can return an error page instead of JSON.
+      }
+      throw FormatException(
+        detail is String ? detail : 'Ошибка сервера (${response.statusCode}).',
+      );
     }
-    return jsonDecode(utf8.decode(response.bodyBytes));
+    return jsonDecode(body);
   }
 
-  Future<List<Map<String, dynamic>>> _load() async =>
-      (await _request(_path) as List).cast<Map<String, dynamic>>();
+  Future<List<Map<String, dynamic>>> _load() async {
+    final path = '$_path?refresh=${DateTime.now().microsecondsSinceEpoch}';
+    return (await _request(path) as List).cast<Map<String, dynamic>>();
+  }
 
   Future<void> _open(Map<String, dynamic> candidate) async {
     final id = candidate['analysis_id'] as String;
-    final changed = await Navigator.push<bool>(
+    await Navigator.push<void>(
       context,
       MaterialPageRoute(
         builder: (_) => _CandidateDetails(
@@ -77,15 +99,31 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
               await _request('hr/analyses/$id') as Map<String, dynamic>,
           resultBuilder: widget.resultBuilder,
           save: (decision, note) async {
-            await _request(
+            final saved = await _request(
               '$_path/$id/decision',
               update: {'decision': decision, 'note': note},
             );
+            if (saved is! Map ||
+                saved['decision'] != decision ||
+                saved['note'] != note) {
+              throw const FormatException('Сервер не подтвердил сохранение.');
+            }
+            if (!mounted) return;
+            setState(() {
+              _candidates = _candidates.then(
+                (rows) => [
+                  for (final row in rows)
+                    if (row['analysis_id'] == id)
+                      {...row, 'decision': decision, 'note': note}
+                    else
+                      row,
+                ],
+              );
+            });
           },
         ),
       ),
     );
-    if (mounted && changed == true) setState(() => _candidates = _load());
   }
 
   @override
@@ -229,6 +267,7 @@ class _CandidateDetailsState extends State<_CandidateDetails> {
   );
   late String _decision = widget.candidate['decision'] as String;
   bool _saving = false;
+  bool _saved = false;
   String? _error;
 
   @override
@@ -246,11 +285,22 @@ class _CandidateDetailsState extends State<_CandidateDetails> {
   Future<void> _save() async {
     setState(() {
       _saving = true;
+      _saved = false;
       _error = null;
     });
     try {
-      await widget.save(_decision, _note.text.trim());
-      if (mounted) Navigator.pop(context, true);
+      final note = _note.text.trim();
+      await widget.save(_decision, note);
+      if (mounted) {
+        setState(() {
+          _note.text = note;
+          _saved = true;
+        });
+      }
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on TimeoutException {
+      if (mounted) setState(() => _error = 'Сервер не ответил вовремя.');
     } on Exception {
       if (mounted) setState(() => _error = 'Не удалось сохранить решение.');
     } finally {
@@ -292,11 +342,23 @@ class _CandidateDetailsState extends State<_CandidateDetails> {
                   ],
                   onChanged: _saving
                       ? null
-                      : (value) => setState(() => _decision = value!),
+                      : (value) => setState(() {
+                          _decision = value!;
+                          _saved = false;
+                          _error = null;
+                        }),
                 ),
                 TextField(
                   controller: _note,
                   readOnly: _saving,
+                  onChanged: (_) {
+                    if (_saved || _error != null) {
+                      setState(() {
+                        _saved = false;
+                        _error = null;
+                      });
+                    }
+                  },
                   maxLength: 3000,
                   minLines: 2,
                   maxLines: 5,
@@ -305,6 +367,7 @@ class _CandidateDetailsState extends State<_CandidateDetails> {
                   ),
                 ),
                 if (_error case final error?) Text(error),
+                if (_saved) const Text('Решение сохранено'),
                 FilledButton(
                   onPressed: _saving ? null : _save,
                   child: const Text('Сохранить решение'),

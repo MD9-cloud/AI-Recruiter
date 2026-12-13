@@ -355,8 +355,11 @@ class RecruiterScreen extends StatefulWidget {
 
 class _RecruiterScreenState extends State<RecruiterScreen> {
   Map<String, dynamic>? _selectedJob;
-  final _name = TextEditingController();
   final _resume = TextEditingController();
+  web.File? _previewFile;
+  List<web.File> _selectedResumeFiles = const [];
+  final _resumeDrafts = <web.File, String>{};
+  final _batchResults = <web.File, ({String label, String? analysisId})>{};
   late Future<List<Map<String, dynamic>>> _jobs;
   final _id = TextEditingController();
   final _client = http.Client();
@@ -401,10 +404,49 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
   @override
   void dispose() {
     _client.close();
-    _name.dispose();
     _resume.dispose();
     _id.dispose();
     super.dispose();
+  }
+
+  Future<http.Response> _createAnalysis(
+    Object? jobId,
+    String resume,
+    String name,
+  ) => _client
+      .post(
+        Uri.parse('$_apiBase/api/hr/jobs/$jobId/analyses'),
+        headers: {..._auth, 'Content-Type': 'application/json'},
+        body: jsonEncode({'resume_text': resume, 'candidate_name': name}),
+      )
+      .timeout(const Duration(seconds: 140));
+
+  Map<String, dynamic> _readAnalysis(http.Response response, int status) {
+    final body = utf8.decode(response.bodyBytes);
+    if (response.statusCode != status) {
+      Object? detail;
+      try {
+        final decoded = jsonDecode(body);
+        if (decoded is Map<String, dynamic>) detail = decoded['detail'];
+      } on FormatException {
+        // An error response may have a non-JSON body.
+      }
+      throw FormatException(
+        'Ошибка сервера (${response.statusCode}): '
+        '${detail ?? 'подробности отсутствуют'}',
+      );
+    }
+
+    final data = jsonDecode(body);
+    if (data is! Map<String, dynamic> ||
+        data['score_percent'] is! num ||
+        data['analysis_id'] is! String ||
+        data['criteria_results'] is! List) {
+      throw const FormatException(
+        'Сервер вернул результат в неожиданном формате.',
+      );
+    }
+    return data;
   }
 
   Future<void> _request({required bool create}) async {
@@ -430,16 +472,11 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
       final endpoint = Uri.parse('$_apiBase/api/hr/analyses');
       final http.Response response;
       if (create) {
-        response = await _client
-            .post(
-              Uri.parse("$_apiBase/api/hr/jobs/${job!['id']}/analyses"),
-              headers: {..._auth, 'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'resume_text': resume,
-                'candidate_name': _name.text.trim(),
-              }),
-            )
-            .timeout(const Duration(seconds: 45));
+        response = await _createAnalysis(
+          job!['id'],
+          resume,
+          _resumeName(resume) ?? '',
+        );
       } else {
         final url = endpoint.replace(
           pathSegments: [...endpoint.pathSegments, id],
@@ -449,39 +486,25 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
             .timeout(const Duration(seconds: 45));
       }
 
-      final body = utf8.decode(response.bodyBytes);
-      if (response.statusCode != (create ? 201 : 200)) {
-        Object? detail;
-        try {
-          final decoded = jsonDecode(body);
-          if (decoded is Map<String, dynamic>) detail = decoded['detail'];
-        } on FormatException {
-          // An error response may have a non-JSON body.
-        }
-        throw FormatException(
-          'Ошибка сервера (${response.statusCode}): '
-          '${detail ?? 'подробности отсутствуют'}',
-        );
-      }
-
-      final data = jsonDecode(body);
-      if (data is! Map<String, dynamic> ||
-          data['score_percent'] is! num ||
-          data['analysis_id'] is! String ||
-          data['criteria_results'] is! List) {
-        throw const FormatException(
-          'Сервер вернул результат в неожиданном формате.',
-        );
-      }
+      final data = _readAnalysis(response, create ? 201 : 200);
 
       if (!mounted) return;
       setState(() {
         _result = data;
-        if (create) _history = _loadHistory();
+        if (create) {
+          _history = _loadHistory();
+          if (_previewFile case final file?) {
+            final name = data['candidate_name'] ?? 'Кандидат без имени';
+            _batchResults[file] = (
+              label: 'Готово · $name · ${data['score_percent']}%',
+              analysisId: data['analysis_id'] as String,
+            );
+          }
+        }
         _id.text = data['analysis_id'] as String;
       });
     } on TimeoutException {
-      if (mounted) setState(() => _error = 'Сервер не ответил за 45 секунд.');
+      if (mounted) setState(() => _error = 'Сервер не ответил вовремя.');
     } on http.ClientException {
       if (mounted) {
         setState(
@@ -498,6 +521,17 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
   @override
   Widget build(BuildContext context) {
     final result = _result;
+    final multipleResumes = _selectedResumeFiles.isNotEmpty;
+    final batchComplete =
+        multipleResumes &&
+        _selectedResumeFiles.every(
+          (file) => _batchResults[file]?.analysisId != null,
+        );
+    final selectedJob = _selectedJob;
+    final canAnalyze =
+        !_loading &&
+        selectedJob != null &&
+        (selectedJob['criteria'] as List).isNotEmpty;
     final wide = MediaQuery.sizeOf(context).width >= 820;
     final form = Center(
       child: ConstrainedBox(
@@ -544,6 +578,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                           _selectedJob = jobs.firstWhere(
                             (job) => job['id'] == id,
                           );
+                          _batchResults.clear();
                           _error = null;
                           _result = null;
                         }),
@@ -551,50 +586,117 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
               },
             ),
             const SizedBox(height: 16),
-            TextField(
-              controller: _name,
-              maxLength: 120,
-              decoration: const InputDecoration(
-                labelText: 'Имя кандидата',
-                border: OutlineInputBorder(),
-                counterText: '',
-              ),
-            ),
-            const SizedBox(height: 16),
             Align(
               alignment: Alignment.centerLeft,
               child: OutlinedButton.icon(
                 onPressed: _loading ? null : _uploadResume,
                 icon: const Icon(Icons.attach_file),
-                label: const Text('Загрузить PDF, DOCX или TXT'),
+                label: Text(
+                  multipleResumes || _previewFile != null
+                      ? 'Добавить PDF, DOCX или TXT'
+                      : 'Загрузить PDF, DOCX или TXT',
+                ),
               ),
             ),
             const SizedBox(height: 12),
-            TextField(
-              controller: _resume,
-              minLines: 4,
-              maxLines: 8,
-              decoration: const InputDecoration(
-                labelText: 'Текст резюме',
-                border: OutlineInputBorder(),
+            if (multipleResumes) ...[
+              for (final (index, file) in _selectedResumeFiles.indexed)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.description_outlined),
+                  title: Text(file.name),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(_batchResults[file]?.label ?? 'Ожидает запуска'),
+                      if (_batchResults[file]?.analysisId case final id?) ...[
+                        SelectableText('ID: $id'),
+                        TextButton(
+                          onPressed: _loading
+                              ? null
+                              : () {
+                                  _id.text = id;
+                                  _request(create: false);
+                                },
+                          child: const Text('Открыть анализ'),
+                        ),
+                      ],
+                    ],
+                  ),
+                  trailing: IconButton(
+                    tooltip: 'Убрать ${file.name} из списка',
+                    onPressed: _loading
+                        ? null
+                        : () => setState(() {
+                            _selectedResumeFiles.removeAt(index);
+                            _resumeDrafts.remove(file);
+                            _batchResults.remove(file);
+                            _error = null;
+                          }),
+                    icon: const Icon(Icons.close),
+                  ),
+                ),
+              FilledButton(
+                onPressed: _loading || batchComplete ? null : _analyzeBatch,
+                child: Text(
+                  batchComplete
+                      ? 'Все резюме проанализированы'
+                      : 'Анализировать все',
+                ),
               ),
-            ),
-            const SizedBox(height: 12),
-            if (_selectedJob case final job?)
-              Text(
-                (job['criteria'] as List).isEmpty
-                    ? 'Добавьте и сохраните критерии в разделе «Вакансии».'
-                    : "Критериев для анализа: ${(job['criteria'] as List).length}",
+            ] else ...[
+              TextField(
+                controller: _resume,
+                readOnly: _loading,
+                onChanged: (text) {
+                  if (_previewFile case final file?) {
+                    if (text.trim().isEmpty) {
+                      setState(() {
+                        _previewFile = null;
+                        _batchResults.remove(file);
+                      });
+                    } else {
+                      _batchResults.remove(file);
+                    }
+                  }
+                },
+                minLines: 4,
+                maxLines: 8,
+                decoration: const InputDecoration(
+                  labelText: 'Текст резюме',
+                  border: OutlineInputBorder(),
+                ),
               ),
-            const SizedBox(height: 12),
-            FilledButton(
-              onPressed:
-                  _loading ||
-                      _selectedJob == null ||
-                      (_selectedJob!['criteria'] as List).isEmpty
-                  ? null
-                  : () => _request(create: true),
-              child: const Text('Анализировать'),
+              const SizedBox(height: 12),
+              if (_selectedJob case final job?)
+                Text(
+                  (job['criteria'] as List).isEmpty
+                      ? 'Добавьте и сохраните критерии в разделе «Вакансии».'
+                      : "Критериев для анализа: ${(job['criteria'] as List).length}",
+                ),
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: canAnalyze ? () => _request(create: true) : null,
+                child: const Text('Анализировать'),
+              ),
+            ],
+            ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _resume,
+              builder: (context, resume, _) {
+                if (!multipleResumes &&
+                    _previewFile == null &&
+                    resume.text.isEmpty &&
+                    result == null) {
+                  return const SizedBox.shrink();
+                }
+                return Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: _loading ? null : _clearCurrentAnalysis,
+                    child: const Text('Очистить текущий анализ'),
+                  ),
+                );
+              },
             ),
             const SizedBox(height: 24),
             TextField(
@@ -639,11 +741,36 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                       ),
                     );
                     if (!mounted) return;
+                    final refreshedJobs = _loadJobs();
+                    final previousJob = _selectedJob;
                     setState(() {
-                      _jobs = _loadJobs();
-                      _selectedJob = job;
-                      _result = null;
+                      _jobs = refreshedJobs;
+                      if (job != null) {
+                        _selectedJob = job;
+                        _batchResults.clear();
+                        _result = null;
+                        _error = null;
+                      }
                     });
+                    if (job != null || previousJob == null) return;
+                    try {
+                      final jobs = await refreshedJobs;
+                      if (!mounted || !identical(_selectedJob, previousJob)) {
+                        return;
+                      }
+                      final updated = jobs
+                          .where((item) => item['id'] == previousJob['id'])
+                          .firstOrNull;
+                      setState(() {
+                        _selectedJob = updated;
+                        if (updated?['version'] != previousJob['version']) {
+                          _batchResults.clear();
+                          _result = null;
+                        }
+                      });
+                    } on Exception {
+                      // The vacancy list already shows a retry action.
+                    }
                   },
             child: const Text('Вакансии'),
           ),
@@ -680,8 +807,118 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
     );
   }
 
+  Future<void> _analyzeBatch() async {
+    final job = _selectedJob;
+    final validationError = job == null
+        ? 'Выберите вакансию вверху страницы.'
+        : (job['criteria'] as List).isEmpty
+        ? 'Добавьте и сохраните критерии в разделе «Вакансии».'
+        : null;
+    if (validationError != null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(validationError)));
+      return;
+    }
+    final jobId = job!['id'];
+    final files = _selectedResumeFiles
+        .where((file) => _batchResults[file]?.analysisId == null)
+        .toList();
+    setState(() {
+      _loading = true;
+      _error = null;
+      _result = null;
+      _id.clear();
+      for (final file in files) {
+        _batchResults[file] = (label: 'В очереди', analysisId: null);
+      }
+    });
+
+    var saved = false;
+    try {
+      for (final file in files) {
+        if (!mounted) return;
+        setState(() {
+          _batchResults[file] = (label: 'Анализируется', analysisId: null);
+        });
+        String label;
+        Map<String, dynamic>? result;
+        try {
+          final resume = _resumeDrafts[file] ?? await _extractResume(file);
+          if (!mounted) return;
+          final name = _resumeName(resume) ?? '';
+          final response = await _createAnalysis(jobId, resume, name);
+          result = _readAnalysis(response, 201);
+          final candidate = result['candidate_name'] ?? 'Кандидат без имени';
+          label = 'Готово · $candidate · ${result['score_percent']}%';
+          saved = true;
+        } on FormatException catch (error) {
+          label = 'Ошибка: ${error.message}';
+        } on TimeoutException {
+          label =
+              'Сервер не ответил вовремя. Проверьте историю перед повтором.';
+        } on http.ClientException {
+          label = 'Не удалось связаться с сервером.';
+        }
+        if (!mounted) return;
+        final analysisId = result?['analysis_id'] as String?;
+        setState(() {
+          _batchResults[file] = (label: label, analysisId: analysisId);
+          if (analysisId != null) {
+            _id.text = analysisId;
+            _result = result;
+          }
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          if (saved) _history = _loadHistory();
+        });
+      }
+    }
+  }
+
+  String? _resumeName(String resume) {
+    final lines = const LineSplitter()
+        .convert(resume)
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty);
+    final prefix = RegExp(
+      r'^(?:ф\.?\s*и\.?\s*о\.?|имя|name)\s*[:–—-]\s*',
+      caseSensitive: false,
+    );
+    final name = RegExp(
+      r'^[\p{Lu}][\p{L}\p{M}-]*(?:\s+[\p{Lu}][\p{L}\p{M}-]*){1,2}$',
+      unicode: true,
+    );
+    for (final line in lines.take(8)) {
+      if (!prefix.hasMatch(line)) continue;
+      final candidate = line
+          .replaceFirst(prefix, '')
+          .split(RegExp(r'\s+[-–—]\s+'))
+          .first
+          .trim();
+      if (candidate.length <= 120 && name.hasMatch(candidate)) return candidate;
+    }
+    for (final line in lines.take(3)) {
+      if (RegExp(
+        r'^(?:резюме|curriculum vitae|resume|cv)(?:\s|:|$)',
+        caseSensitive: false,
+      ).hasMatch(line)) {
+        continue;
+      }
+      final candidate = line.split(RegExp(r'\s+[-–—]\s+')).first.trim();
+      if (candidate.length <= 120 && name.hasMatch(candidate)) return candidate;
+    }
+    return null;
+  }
+
   Future<void> _uploadResume() async {
-    final picker = web.FileUploadInputElement()..accept = '.pdf,.docx,.txt';
+    final picker = web.FileUploadInputElement()
+      ..accept = '.pdf,.docx,.txt'
+      ..multiple = true;
     final picked = Future.any([
       picker.onChange.first,
       picker.on['cancel'].first,
@@ -691,46 +928,95 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
     final files = picker.files;
     if (!mounted || _loading || files == null || files.isEmpty) return;
 
+    final preview = _previewFile;
+    final total =
+        _selectedResumeFiles.length + (preview == null ? 0 : 1) + files.length;
+    if (total > 20) {
+      setState(() => _error = 'Выберите до 20 резюме за раз.');
+      return;
+    }
+    if (total > 1) {
+      setState(() {
+        if (preview != null) {
+          _resumeDrafts[preview] = _resume.text.trim();
+          _previewFile = null;
+          _resume.clear();
+        }
+        _selectedResumeFiles = [
+          ..._selectedResumeFiles,
+          if (preview != null) preview,
+          ...files,
+        ];
+        _error = null;
+        _result = null;
+      });
+      return;
+    }
+
     final file = files.single;
     setState(() {
+      _selectedResumeFiles = const [];
+      _batchResults.clear();
       _loading = true;
       _error = null;
     });
     try {
-      if (file.size > 10 * 1024 * 1024) {
-        throw const FormatException('Файл превышает 10 МБ.');
-      }
-      final form = web.FormData()..appendBlob('file', file, file.name);
-      final request = web.HttpRequest()
-        ..open('POST', '$_apiBase/api/hr/analyses/resume-text')
-        ..setRequestHeader('Authorization', 'Bearer ${widget.token}');
-      final finished = Future.any([
-        request.onLoad.first,
-        request.onError.first.then(
-          (_) => throw const FormatException('Сервер недоступен.'),
-        ),
-      ]);
-      request.send(form);
-      await finished.timeout(
-        const Duration(seconds: 30),
-        onTimeout: () {
-          request.abort();
-          throw const FormatException('Сервер не успел прочитать файл.');
-        },
-      );
-      final data = jsonDecode(request.responseText ?? '');
-      if (request.status != 200 || data is! Map || data['text'] is! String) {
-        final detail = data is Map ? data['detail'] : null;
-        throw FormatException(
-          detail is String ? detail : 'Не удалось прочитать файл.',
-        );
-      }
-      if (mounted) setState(() => _resume.text = data['text'] as String);
+      final resume = await _extractResume(file);
+      if (!mounted) return;
+      setState(() {
+        _resume.text = resume;
+        _previewFile = file;
+      });
     } on FormatException catch (error) {
       if (mounted) setState(() => _error = error.message);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  Future<String> _extractResume(web.File file) async {
+    if (file.size > 10 * 1024 * 1024) {
+      throw const FormatException('Файл превышает 10 МБ.');
+    }
+    final form = web.FormData()..appendBlob('file', file, file.name);
+    final request = web.HttpRequest()
+      ..open('POST', '$_apiBase/api/hr/analyses/resume-text')
+      ..setRequestHeader('Authorization', 'Bearer ${widget.token}');
+    final finished = Future.any([
+      request.onLoad.first,
+      request.onError.first.then(
+        (_) => throw const FormatException('Сервер недоступен.'),
+      ),
+    ]);
+    request.send(form);
+    await finished.timeout(
+      const Duration(seconds: 30),
+      onTimeout: () {
+        request.abort();
+        throw const FormatException('Сервер не успел прочитать файл.');
+      },
+    );
+    final data = jsonDecode(request.responseText ?? '');
+    if (request.status != 200 || data is! Map || data['text'] is! String) {
+      final detail = data is Map ? data['detail'] : null;
+      throw FormatException(
+        detail is String ? detail : 'Не удалось прочитать файл.',
+      );
+    }
+    return data['text'] as String;
+  }
+
+  void _clearCurrentAnalysis() {
+    setState(() {
+      _previewFile = null;
+      _selectedResumeFiles = const [];
+      _resumeDrafts.clear();
+      _batchResults.clear();
+      _resume.clear();
+      _id.clear();
+      _result = null;
+      _error = null;
+    });
   }
 
   Future<void> _clearHistory() async {

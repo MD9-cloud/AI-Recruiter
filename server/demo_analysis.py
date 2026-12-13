@@ -158,6 +158,16 @@ def create_saved_analysis(payload: AnalysisInput, owner_id: int | None, *, job_i
         ],
     )
     with connect() as db:
+        if owner_id is not None and job_id is not None and not saved.candidate_name:
+            prefix = "Неизвестный кандидат "
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT COALESCE(MAX(CAST(substr(json_extract(result, '$.candidate_name'), ?) AS INTEGER)), 0) + 1 "
+                "FROM demo_analyses WHERE owner_id=? AND json_extract(result, '$.job_id')=? "
+                "AND json_extract(result, '$.candidate_name') GLOB ?",
+                (len(prefix) + 1, owner_id, job_id, prefix + "[0-9]*"),
+            ).fetchone()
+            saved.candidate_name = f"{prefix}{row[0]}"
         db.execute("INSERT INTO demo_analyses(id,result,owner_id) VALUES(?,?,?)", (str(saved.analysis_id), saved.model_dump_json(), owner_id))
     return saved
 
