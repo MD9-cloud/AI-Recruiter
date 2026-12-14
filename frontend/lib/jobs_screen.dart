@@ -1,11 +1,14 @@
 // ignore_for_file: deprecated_member_use, avoid_web_libraries_in_flutter
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as web;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
+import 'vacancy_draft_screen.dart';
 import 'workspace_heading.dart';
 
 class JobsScreen extends StatefulWidget {
@@ -86,6 +89,37 @@ class _JobsScreenState extends State<JobsScreen> {
     if (mounted) setState(() => _jobs = jobs);
   }
 
+  Future<void> _openDraft() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => VacancyDraftScreen(
+          apiBase: widget.apiBase,
+          token: widget.token,
+          client: _client,
+          downloadDocx: _downloadDocx,
+          importDocx: () => _pickVacancyFile('.docx'),
+        ),
+      ),
+    );
+    if (mounted) await _run(_reload);
+  }
+
+  void _downloadDocx(String filename, Uint8List bytes) {
+    final url = web.Url.createObjectUrlFromBlob(
+      web.Blob([bytes], vacancyDocxMime),
+    );
+    final link = web.AnchorElement(href: url)
+      ..download = filename
+      ..style.display = 'none';
+    web.document.body?.append(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      Timer(const Duration(seconds: 5), () => web.Url.revokeObjectUrl(url));
+    }
+  }
+
   void _select(Map<String, dynamic>? job) {
     setState(() {
       _selected = job;
@@ -131,8 +165,10 @@ class _JobsScreenState extends State<JobsScreen> {
     if (mounted) _select(_jobs.firstWhere((job) => job['id'] == id));
   });
 
-  Future<void> _upload() async {
-    final picker = web.FileUploadInputElement()..accept = '.pdf,.docx,.txt';
+  Future<({String title, String body})?> _pickVacancyFile(
+    String accepted,
+  ) async {
+    final picker = web.FileUploadInputElement()..accept = accepted;
     final picked = Future.any([
       picker.onChange.first,
       picker.on['cancel'].first,
@@ -140,38 +176,46 @@ class _JobsScreenState extends State<JobsScreen> {
     picker.click();
     await picked;
     final files = picker.files;
-    if (!mounted || files == null || files.isEmpty) return;
-    await _run(() async {
-      final file = files.single;
-      if (file.size > 10 * 1024 * 1024) {
-        throw const FormatException('Файл превышает 10 МБ.');
-      }
-      final form = web.FormData()..appendBlob('file', file, file.name);
-      final request = web.HttpRequest()
-        ..open('POST', _url('extract').toString());
-      request.setRequestHeader('Authorization', _auth['Authorization']!);
-      final finished = Future.any([
-        request.onLoad.first,
-        request.onError.first.then(
-          (_) => throw const FormatException('Сервер недоступен.'),
-        ),
-      ]);
-      request.send(form);
-      await finished.timeout(
-        const Duration(seconds: 30),
-        onTimeout: () {
-          request.abort();
-          throw const FormatException('Сервер не успел прочитать файл.');
-        },
-      );
-      final result = _decode(request.status ?? 0, request.responseText ?? '');
-      if (mounted)
-        setState(() {
-          _body.text = result['body'] as String;
-          _dirty = true;
-        });
-    });
+    if (!mounted || files == null || files.isEmpty) return null;
+    final file = files.single;
+    if (file.size > 10 * 1024 * 1024) {
+      throw const FormatException('Файл превышает 10 МБ.');
+    }
+    final form = web.FormData()..appendBlob('file', file, file.name);
+    final request = web.HttpRequest()..open('POST', _url('extract').toString());
+    request.setRequestHeader('Authorization', _auth['Authorization']!);
+    final finished = Future.any([
+      request.onLoad.first,
+      request.onError.first.then(
+        (_) => throw const FormatException('Сервер недоступен.'),
+      ),
+    ]);
+    request.send(form);
+    await finished.timeout(
+      const Duration(seconds: 30),
+      onTimeout: () {
+        request.abort();
+        throw const FormatException('Сервер не успел прочитать файл.');
+      },
+    );
+    final result = _decode(request.status ?? 0, request.responseText ?? '');
+    final title = file.name
+        .replaceFirst(RegExp(r'\.[^.]+$'), '')
+        .replaceFirst('Вакансия — ', '');
+    return (
+      title: String.fromCharCodes(title.runes.take(200)),
+      body: result['body'] as String,
+    );
   }
+
+  Future<void> _upload() => _run(() async {
+    final imported = await _pickVacancyFile('.pdf,.docx,.txt');
+    if (!mounted || imported == null) return;
+    setState(() {
+      _body.text = imported.body;
+      _dirty = true;
+    });
+  });
 
   Future<void> _suggestCriteria() async {
     final body = _body.text.trim();
@@ -320,13 +364,21 @@ class _JobsScreenState extends State<JobsScreen> {
                     onTap: _busy ? null : () => _select(job),
                   ),
                 ),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: _busy ? null : () => _select(null),
-                  icon: const Icon(Icons.add),
-                  label: const Text('Новая вакансия'),
-                ),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  TextButton.icon(
+                    onPressed: _busy ? null : () => _select(null),
+                    icon: const Icon(Icons.add),
+                    label: const Text('Новая вакансия'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _openDraft,
+                    icon: const Icon(Icons.auto_awesome_outlined),
+                    label: const Text('Черновик из базы знаний'),
+                  ),
+                ],
               ),
               const Divider(),
               TextField(
