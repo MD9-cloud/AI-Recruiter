@@ -678,41 +678,104 @@ def analyze_hr_job(job_id: int, payload: JobAnalysisInput, user: HR):
     return saved.create_saved_analysis(analysis, user["id"], job_id=job_id, job_version=job["version"])
 
 
-@app.get("/api/hr/jobs/{job_id}/candidates")
-def hr_job_candidates(job_id: int, user: HR):
-    with connect() as db:
-        job = job_for(db, job_id, user)
-        rows = db.execute(
-            """
+def hr_candidate_rows(db, job, owner_id, *, root=None):
+    rows = db.execute(
+        """
+        WITH versions AS (
             SELECT a.id AS analysis_id,
+                   COALESCE(a.candidate_root_id, a.id) AS candidate_id,
                    COALESCE(json_extract(a.result, '$.candidate_name'), '') AS candidate_name,
                    json_extract(a.result, '$.score_percent') AS score_percent,
                    json_array_length(a.result, '$.unconfirmed_required') AS missing_required,
                    CASE WHEN json_extract(a.result, '$.job_version') = ?
                         THEN 'ready' ELSE 'outdated' END AS status,
                    COALESCE(d.decision, 'Не рассмотрен') AS decision,
-                   COALESCE(d.note, '') AS note
+                   COALESCE(d.note, '') AS note,
+                   a.rowid AS saved_order,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY COALESCE(a.candidate_root_id, a.id) ORDER BY a.rowid DESC
+                   ) AS revision
               FROM demo_analyses a
               LEFT JOIN hr_analysis_decisions d ON d.analysis_id = a.id
              WHERE a.owner_id = ? AND json_extract(a.result, '$.job_id') = ?
-             ORDER BY a.rowid DESC
-            """,
-            (job["version"], user["id"], job_id),
-        ).fetchall()
+               AND (? IS NULL OR a.candidate_root_id = ? OR a.id = ?)
+        )
+        SELECT analysis_id,candidate_id,candidate_name,score_percent,missing_required,status,decision,note
+          FROM versions WHERE ? IS NOT NULL OR revision = 1 ORDER BY saved_order DESC
+        """,
+        (job["version"], owner_id, job["id"], root, root, root, root),
+    )
     return [dict(row) for row in rows]
+
+
+def hr_candidate_root(db, job_id, owner_id, analysis_id):
+    row = db.execute(
+        "SELECT COALESCE(candidate_root_id,id) FROM demo_analyses "
+        "WHERE id=? AND owner_id=? AND json_extract(result, '$.job_id')=?",
+        (str(analysis_id), owner_id, job_id),
+    ).fetchone()
+    return row[0] if row else not_found()
+
+
+def require_current_analysis(versions, analysis_id):
+    if not versions or versions[0]["analysis_id"] != str(analysis_id):
+        raise HTTPException(409, "У кандидата уже есть новый анализ. Откройте список кандидатов заново.")
+
+
+@app.get("/api/hr/jobs/{job_id}/candidates")
+def hr_job_candidates(job_id: int, user: HR):
+    with connect() as db:
+        return hr_candidate_rows(db, job_for(db, job_id, user), user["id"])
+
+
+@app.get("/api/hr/jobs/{job_id}/candidates/{analysis_id}/history")
+def hr_candidate_history(job_id: int, analysis_id: UUID, user: HR):
+    with connect() as db:
+        job = job_for(db, job_id, user)
+        root = hr_candidate_root(db, job_id, user["id"], analysis_id)
+        return hr_candidate_rows(db, job, user["id"], root=root)
+
+
+@app.post("/api/hr/jobs/{job_id}/candidates/{analysis_id}/reanalyze")
+def reanalyze_hr_candidate(job_id: int, analysis_id: UUID, user: HR,
+                           resume: Annotated[UploadFile, File()],
+                           consent: Annotated[bool, Form()] = False):
+    owner_id = user["id"]
+    if ai_module.load_settings().mode == "live" and not consent:
+        raise HTTPException(422, "Подтвердите передачу текста внешнему ИИ.")
+    with connect() as db:
+        job = job_json(job_for(db, job_id, user))
+        root = hr_candidate_root(db, job_id, owner_id, analysis_id)
+        versions = hr_candidate_rows(db, job, owner_id, root=root)
+        require_current_analysis(versions, analysis_id)
+    try:
+        _, _, body = read_upload(resume)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    payload = saved.AnalysisInput(
+        resume_text=body,
+        candidate_name=versions[0]["candidate_name"],
+        vacancy_text=job["body"],
+        criteria=[{"id": f"c{i}", **criterion}
+                  for i, criterion in enumerate(job["criteria"], 1)],
+    )
+    result = saved.prepare_saved_analysis(payload, job_id=job_id, job_version=job["version"])
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        current_job = job_for(db, job_id, user)
+        require_current_analysis(hr_candidate_rows(db, current_job, owner_id, root=root), analysis_id)
+        saved.insert_saved_analysis(db, result, owner_id, candidate_root_id=root)
+        current = hr_candidate_rows(db, current_job, owner_id, root=root)[0]
+    return {"candidate": current, "result": result}
 
 
 @app.put("/api/hr/jobs/{job_id}/candidates/{analysis_id}/decision")
 def save_hr_analysis_decision(job_id: int, analysis_id: UUID, payload: Decision, user: HR):
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        job_for(db, job_id, user)
-        analysis = db.execute(
-            "SELECT 1 FROM demo_analyses WHERE id=? AND owner_id=? AND json_extract(result, '$.job_id')=?",
-            (str(analysis_id), user["id"], job_id),
-        ).fetchone()
-        if analysis is None:
-            not_found()
+        job = job_for(db, job_id, user)
+        root = hr_candidate_root(db, job_id, user["id"], analysis_id)
+        require_current_analysis(hr_candidate_rows(db, job, user["id"], root=root), analysis_id)
         db.execute(
             """
             INSERT INTO hr_analysis_decisions (analysis_id, decision, note)

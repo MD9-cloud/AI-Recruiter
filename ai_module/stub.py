@@ -11,6 +11,11 @@ CONTROL = {
 STOP = {"знает", "знание", "опыт", "работы", "работал", "умеет", "владеет", "навыки", "уверенное", "года",
         "лет", "более", "менее", "хорошее", "базовое", "понимание", "разрабатывал", "использовал"}
 PREFERRED = re.compile(r"плюс|желательн|приветству|преимуществ", re.I)
+CLAUSE_BREAK = re.compile(r"[,;]|\b(?:но|однако|а)\b", re.I)
+NEGATED_EXPERIENCE = re.compile(
+    r"\b(?:не\s+(?:зна\w+|работа\w+|пользова\w+|использова\w+|владе\w+|уме\w+|встреча\w+)"
+    r"|нет\s+опыта|опыта[^,;.!?]*\bнет|без\s+опыта)\b"
+)
 
 
 def analyze(items: list[dict], resume: str) -> dict:
@@ -29,17 +34,24 @@ def analyze(items: list[dict], resume: str) -> dict:
     for item in items:
         keys = _keywords(item["text"])
         best, hits = None, 0
+        denied = False
         for sentence in sentences:
-            low = sentence.casefold()
-            found = sum(1 for key in keys if key in low)
-            if found > hits:
-                best, hits = sentence, found
+            for clause in CLAUSE_BREAK.split(sentence):
+                low = clause.casefold()
+                found = sum(1 for key in keys if key in low)
+                if found and NEGATED_EXPERIENCE.search(low):
+                    denied = True
+                    continue
+                if found > hits:
+                    best, hits = clause.strip(), found
         if keys and hits == len(keys):
             status, reason = "confirmed", "Все ключевые слова критерия найдены в резюме."
         elif hits:
             status, reason = "partial", "Найдена только часть ключевых слов критерия."
         else:
             status, reason, best = "unconfirmed", "Подтверждение в тексте резюме не найдено.", None
+            if denied:
+                reason = "В резюме указано, что навыка или опыта нет."
         rows.append({"criterion_id": item["id"], "status": status, "reason": reason, "quote": best})
         (gaps if status == "unconfirmed" else matches).append(item["text"])
     return {"criteria_results": rows, "matches": matches, "gaps": gaps,

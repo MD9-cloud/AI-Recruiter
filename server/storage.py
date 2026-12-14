@@ -103,7 +103,10 @@ def initialize():
         db.execute("BEGIN IMMEDIATE")
         if not any(column["name"] == "owner_id" for column in db.execute("PRAGMA table_info(demo_analyses)")):
             db.execute("ALTER TABLE demo_analyses ADD COLUMN owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE")
+        if not any(column["name"] == "candidate_root_id" for column in db.execute("PRAGMA table_info(demo_analyses)")):
+            db.execute("ALTER TABLE demo_analyses ADD COLUMN candidate_root_id TEXT REFERENCES demo_analyses(id) ON DELETE CASCADE")
         db.execute("CREATE INDEX IF NOT EXISTS demo_analyses_owner ON demo_analyses(owner_id)")
+        db.execute("CREATE INDEX IF NOT EXISTS demo_analyses_candidate ON demo_analyses(candidate_root_id)")
         db.execute("UPDATE analyses SET status='error',error='Сервер перезапустился. Повторите анализ.' WHERE status IN ('queued','running')")
         db.execute("DELETE FROM sessions WHERE expires <= unixepoch()")
         if not db.execute("SELECT 1 FROM users LIMIT 1").fetchone():

@@ -25,6 +25,49 @@ def login(client, username, password):
 
 
 class Acceptance(unittest.TestCase):
+    def test_hr_candidate_reanalysis_keeps_previous_review(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            storage, "DB", Path(temporary) / "revisions.sqlite3"
+        ), TestClient(app) as client:
+            hr = login(client, "hr", "RecruiterDemo2026!")
+            job = client.post("/api/jobs", headers=hr, json={
+                "title": "Python", "body": "Python",
+                "criteria": [{"text": "Python", "weight": 2, "required": True}],
+            }).json()["id"]
+            root = f"/api/hr/jobs/{job}"
+            first = client.post(root + "/analyses", headers=hr, json={
+                "candidate_name": "Анна Орлова", "resume_text": "Работаю с SQL.",
+            }).json()
+            candidate = root + f"/candidates/{first['analysis_id']}"
+            decision = {"decision": "Пригласить", "note": "Спросить про Docker"}
+            self.assertEqual(client.put(candidate + "/decision", headers=hr, json=decision).status_code, 200)
+
+            broken = client.post(candidate + "/reanalyze", headers=hr,
+                                 files={"resume": ("broken.pdf", b"Not a PDF.")})
+            self.assertEqual(broken.status_code, 422)
+            self.assertEqual(client.get(root + "/candidates", headers=hr).json()[0]["decision"],
+                             "Пригласить")
+
+            resume = {"resume": ("new.txt", "Пишу на Python.".encode())}
+            response = client.post(candidate + "/reanalyze", headers=hr, files=resume)
+            self.assertEqual(response.status_code, 200, response.text)
+            revision = response.json()
+            current = revision["candidate"]
+            self.assertEqual(client.get(root + "/candidates", headers=hr).json(), [current])
+            self.assertEqual(current["candidate_name"], "Анна Орлова")
+            self.assertEqual(current["candidate_id"], first["analysis_id"])
+            self.assertNotEqual(current["score_percent"], first["score_percent"])
+            self.assertEqual((current["decision"], current["note"]), ("Не рассмотрен", ""))
+            history = client.get(candidate + "/history", headers=hr).json()
+            self.assertEqual(history[0], current)
+            self.assertEqual(history[1]["note"], decision["note"])
+            self.assertEqual(history[1]["decision"], decision["decision"])
+            self.assertEqual(history[1]["score_percent"], first["score_percent"])
+            previous = client.get("/api/hr/analyses/" + first["analysis_id"], headers=hr).json()
+            self.assertEqual(previous["resume_text"], "Работаю с SQL.")
+            self.assertEqual(client.post(candidate + "/reanalyze", headers=hr, files=resume).status_code, 409)
+            self.assertEqual(client.put(candidate + "/decision", headers=hr, json=decision).status_code, 409)
+
     def test_hr_batch_uses_background_queue_and_saved_results(self):
         started = Event()
         release = Event()

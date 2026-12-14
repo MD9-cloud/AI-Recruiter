@@ -159,7 +159,7 @@ def prepare_saved_analysis(payload: AnalysisInput, *, job_id=None, job_version=N
     )
 
 
-def insert_saved_analysis(db, saved: SavedAnalysis, owner_id: int | None):
+def insert_saved_analysis(db, saved: SavedAnalysis, owner_id: int | None, *, candidate_root_id=None):
     if owner_id is not None and saved.job_id is not None and not saved.candidate_name:
         prefix = "Неизвестный кандидат "
         row = db.execute(
@@ -169,7 +169,10 @@ def insert_saved_analysis(db, saved: SavedAnalysis, owner_id: int | None):
             (len(prefix) + 1, owner_id, saved.job_id, prefix + "[0-9]*"),
         ).fetchone()
         saved.candidate_name = f"{prefix}{row[0]}"
-    db.execute("INSERT INTO demo_analyses(id,result,owner_id) VALUES(?,?,?)", (str(saved.analysis_id), saved.model_dump_json(), owner_id))
+    db.execute(
+        "INSERT INTO demo_analyses(id,result,owner_id,candidate_root_id) VALUES(?,?,?,?)",
+        (str(saved.analysis_id), saved.model_dump_json(), owner_id, candidate_root_id),
+    )
 
 
 def create_saved_analysis(payload: AnalysisInput, owner_id: int | None, *, job_id=None, job_version=None):

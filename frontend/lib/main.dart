@@ -742,6 +742,8 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                       jobTitle: job['title'] as String,
                       resultBuilder: (result) =>
                           _AnalysisResult(result: result),
+                      reanalyze: (id) =>
+                          _reanalyzeCandidate(job['id'] as int, id),
                     ),
                   ),
                 ),
@@ -1068,7 +1070,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
     }
   }
 
-  Future<bool> _confirmBatchProcessing() async {
+  Future<bool> _confirmResumeProcessing() async {
     final response = await _client
         .get(Uri.parse('$_apiBase/api/info'))
         .timeout(const Duration(seconds: 10));
@@ -1139,7 +1141,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
     });
     var submitted = false;
     try {
-      if (!await _confirmBatchProcessing() || !mounted) return;
+      if (!await _confirmResumeProcessing() || !mounted) return;
       final form = web.FormData()..append('consent', 'true');
       if (!retry) {
         final drafts = <String, String>{};
@@ -1288,18 +1290,54 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
     );
   }
 
-  Future<void> _uploadResume() async {
+  Future<List<web.File>> _pickResumes({required bool multiple}) async {
     final picker = web.FileUploadInputElement()
       ..accept = '.pdf,.docx,.txt'
-      ..multiple = true;
+      ..multiple = multiple;
     final picked = Future.any([
       picker.onChange.first,
       picker.on['cancel'].first,
     ]);
     picker.click();
     await picked;
-    final files = picker.files;
-    if (!mounted || _loading || files == null || files.isEmpty) return;
+    return picker.files ?? const [];
+  }
+
+  Future<Map<String, dynamic>?> _reanalyzeCandidate(
+    int jobId,
+    String analysisId,
+  ) async {
+    final files = await _pickResumes(multiple: false);
+    if (!mounted || files.isEmpty) return null;
+    final file = files.single;
+    if (file.size > 10 * 1024 * 1024) {
+      throw const FormatException('Файл превышает 10 МБ.');
+    }
+    if (!await _confirmResumeProcessing() || !mounted) return null;
+    final form = web.FormData()
+      ..appendBlob('resume', file, file.name)
+      ..append('consent', 'true');
+    final data = await _postResumeForm(
+      'hr/jobs/$jobId/candidates/$analysisId/reanalyze',
+      form,
+      const Duration(minutes: 3),
+    );
+    if (data is! Map<String, dynamic> ||
+        data['candidate'] is! Map<String, dynamic> ||
+        data['result'] is! Map<String, dynamic>) {
+      throw const FormatException('Не удалось получить новый результат.');
+    }
+    if (mounted) {
+      setState(() {
+        _history = _loadHistory();
+      });
+    }
+    return data;
+  }
+
+  Future<void> _uploadResume() async {
+    final files = await _pickResumes(multiple: true);
+    if (!mounted || _loading || files.isEmpty) return;
 
     final preview = _previewFile;
     final total =

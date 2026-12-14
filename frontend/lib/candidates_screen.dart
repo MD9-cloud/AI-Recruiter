@@ -22,6 +22,7 @@ class CandidatesScreen extends StatefulWidget {
     required this.jobId,
     required this.jobTitle,
     required this.resultBuilder,
+    this.reanalyze,
     this.client,
   });
 
@@ -30,6 +31,7 @@ class CandidatesScreen extends StatefulWidget {
   final int jobId;
   final String jobTitle;
   final Widget Function(Map<String, dynamic>) resultBuilder;
+  final Future<Map<String, dynamic>?> Function(String analysisId)? reanalyze;
   final http.Client? client;
 
   @override
@@ -90,17 +92,45 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
     return (await _request(path) as List).cast<Map<String, dynamic>>();
   }
 
+  void _updateCandidate(String id, Map<String, dynamic> changes) {
+    if (!mounted) return;
+    setState(() {
+      _candidates = _candidates.then(
+        (rows) => [
+          for (final row in rows)
+            if (row['analysis_id'] == id) {...row, ...changes} else row,
+        ],
+      );
+    });
+  }
+
   Future<void> _open(Map<String, dynamic> candidate) async {
-    final id = candidate['analysis_id'] as String;
     await Navigator.push<void>(
       context,
       MaterialPageRoute(
         builder: (_) => _CandidateDetails(
           candidate: candidate,
-          loadResult: () async =>
+          loadResult: (id) async =>
               await _request('hr/analyses/$id') as Map<String, dynamic>,
+          loadHistory: (id) async {
+            final refresh = DateTime.now().microsecondsSinceEpoch;
+            final data = await _request('$_path/$id/history?refresh=$refresh');
+            return (data as List).cast<Map<String, dynamic>>();
+          },
+          reanalyze: widget.reanalyze == null
+              ? null
+              : (id) async {
+                  final response = await widget.reanalyze!(id);
+                  if (response != null) {
+                    _updateCandidate(
+                      id,
+                      response['candidate'] as Map<String, dynamic>,
+                    );
+                  }
+                  return response;
+                },
           resultBuilder: widget.resultBuilder,
-          save: (decision, note) async {
+          save: (id, decision, note) async {
             final saved = await _request(
               '$_path/$id/decision',
               update: {'decision': decision, 'note': note},
@@ -110,18 +140,7 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
                 saved['note'] != note) {
               throw const FormatException('Сервер не подтвердил сохранение.');
             }
-            if (!mounted) return;
-            setState(() {
-              _candidates = _candidates.then(
-                (rows) => [
-                  for (final row in rows)
-                    if (row['analysis_id'] == id)
-                      {...row, 'decision': decision, 'note': note}
-                    else
-                      row,
-                ],
-              );
-            });
+            _updateCandidate(id, {'decision': decision, 'note': note});
           },
         ),
       ),
@@ -152,7 +171,9 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
                   if (snapshot.hasError) {
                     return Center(
                       child: TextButton(
-                        onPressed: () => setState(() => _candidates = _load()),
+                        onPressed: () => setState(() {
+                          _candidates = _load();
+                        }),
                         child: const Text(
                           'Не удалось загрузить список. Повторить',
                         ),
@@ -288,14 +309,20 @@ class _CandidateDetails extends StatefulWidget {
   const _CandidateDetails({
     required this.candidate,
     required this.loadResult,
+    required this.loadHistory,
     required this.resultBuilder,
     required this.save,
+    this.reanalyze,
   });
 
   final Map<String, dynamic> candidate;
-  final Future<Map<String, dynamic>> Function() loadResult;
+  final Future<Map<String, dynamic>> Function(String analysisId) loadResult;
+  final Future<List<Map<String, dynamic>>> Function(String analysisId)
+  loadHistory;
+  final Future<Map<String, dynamic>?> Function(String analysisId)? reanalyze;
   final Widget Function(Map<String, dynamic>) resultBuilder;
-  final Future<void> Function(String decision, String note) save;
+  final Future<void> Function(String analysisId, String decision, String note)
+  save;
 
   @override
   State<_CandidateDetails> createState() => _CandidateDetailsState();
@@ -303,18 +330,23 @@ class _CandidateDetails extends StatefulWidget {
 
 class _CandidateDetailsState extends State<_CandidateDetails> {
   late Future<Map<String, dynamic>> _result;
+  Future<List<Map<String, dynamic>>>? _history;
+  late Map<String, dynamic> _candidate = widget.candidate;
+  String get _analysisId => _candidate['analysis_id'] as String;
   late final _note = TextEditingController(
     text: widget.candidate['note'] as String,
   );
   late String _decision = widget.candidate['decision'] as String;
   bool _saving = false;
+  bool _reanalyzing = false;
+  bool get _busy => _saving || _reanalyzing;
   bool _saved = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    _result = widget.loadResult();
+    _result = widget.loadResult(_analysisId);
   }
 
   @override
@@ -331,10 +363,11 @@ class _CandidateDetailsState extends State<_CandidateDetails> {
     });
     try {
       final note = _note.text.trim();
-      await widget.save(_decision, note);
+      await widget.save(_analysisId, _decision, note);
       if (mounted) {
         setState(() {
           _note.text = note;
+          _candidate = {..._candidate, 'decision': _decision, 'note': note};
           _saved = true;
         });
       }
@@ -349,114 +382,295 @@ class _CandidateDetailsState extends State<_CandidateDetails> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    body: Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760),
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
-              child: WorkspaceHeading(title: _candidateName(widget.candidate)),
+  Future<void> _replaceResume() async {
+    if (_decision != _candidate['decision'] ||
+        _note.text.trim() != _candidate['note']) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Есть несохранённое решение'),
+          content: const Text(
+            'Чтобы добавить эти правки в историю, сначала сохраните решение.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Вернуться'),
             ),
-            Expanded(
-              child: FutureBuilder(
-                future: _result,
-                builder: (context, snapshot) {
-                  if (snapshot.connectionState != ConnectionState.done) {
-                    return const Center(child: CircularProgressIndicator());
-                  }
-                  if (snapshot.hasError) {
-                    return Center(
-                      child: TextButton(
-                        onPressed: () =>
-                            setState(() => _result = widget.loadResult()),
-                        child: const Text(
-                          'Не удалось открыть анализ. Повторить',
-                        ),
-                      ),
-                    );
-                  }
-                  final result = snapshot.data!;
-                  return ListView(
-                    padding: const EdgeInsets.all(24),
-                    children: [
-                      Text(_statuses[widget.candidate['status']]!),
-                      DropdownButton<String>(
-                        value: _decision,
-                        items: [
-                          for (final item in _decisions)
-                            DropdownMenuItem(value: item, child: Text(item)),
-                        ],
-                        onChanged: _saving
-                            ? null
-                            : (value) => setState(() {
-                                _decision = value!;
-                                _saved = false;
-                                _error = null;
-                              }),
-                      ),
-                      TextField(
-                        controller: _note,
-                        readOnly: _saving,
-                        onChanged: (_) {
-                          if (_saved || _error != null) {
-                            setState(() {
-                              _saved = false;
-                              _error = null;
-                            });
-                          }
-                        },
-                        maxLength: 3000,
-                        minLines: 2,
-                        maxLines: 5,
-                        decoration: const InputDecoration(
-                          labelText: 'Комментарий HR',
-                        ),
-                      ),
-                      if (_error case final error?) Text(error),
-                      if (_saved) const Text('Решение сохранено'),
-                      FilledButton(
-                        onPressed: _saving ? null : _save,
-                        child: const Text('Сохранить решение'),
-                      ),
-                      widget.resultBuilder(result),
-                      for (final section in {
-                        'matches': 'Совпадения',
-                        'gaps': 'Пробелы',
-                        'questions': 'Вопросы',
-                      }.entries)
-                        if (result[section.key] case final List items
-                            when items.isNotEmpty)
-                          ExpansionTile(
-                            title: Text(section.value),
-                            children: [
-                              for (final item in items)
-                                ListTile(title: Text(item as String)),
-                            ],
-                          ),
-                      if (result['summary'] case final String summary)
-                        ListTile(
-                          title: const Text('Вывод анализа'),
-                          subtitle: Text(summary),
-                        ),
-                      if (result['resume_text'] case final String resume)
-                        ExpansionTile(
-                          title: const Text('Текст резюме'),
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.all(16),
-                              child: SelectableText(resume),
-                            ),
-                          ],
-                        ),
-                    ],
-                  );
-                },
-              ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Продолжить без правок'),
             ),
           ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+    }
+
+    setState(() {
+      _reanalyzing = true;
+      _error = null;
+    });
+    try {
+      final response = await widget.reanalyze!(_analysisId);
+      if (!mounted || response == null) return;
+      setState(() {
+        _candidate = response['candidate'] as Map<String, dynamic>;
+        _result = Future.value(response['result'] as Map<String, dynamic>);
+        _decision = _candidate['decision'] as String;
+        _note.text = _candidate['note'] as String;
+        _saved = false;
+        if (_history != null) _history = widget.loadHistory(_analysisId);
+      });
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on TimeoutException {
+      if (mounted) {
+        setState(
+          () => _error = 'Сервер не ответил вовремя. Проверьте карточку в списке кандидатов.',
+        );
+      }
+    } on Exception {
+      if (mounted) setState(() => _error = 'Не удалось повторить анализ.');
+    } finally {
+      if (mounted) setState(() => _reanalyzing = false);
+    }
+  }
+
+  Widget _analysisHistory() {
+    return ExpansionTile(
+      title: const Text('История анализов'),
+      onExpansionChanged: (expanded) {
+        if (expanded && _history == null) {
+          setState(() {
+            _history = widget.loadHistory(_analysisId);
+          });
+        }
+      },
+      children: [
+        if (_history != null)
+          FutureBuilder(
+            future: _history,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState != ConnectionState.done) {
+                return const LinearProgressIndicator();
+              }
+              if (snapshot.hasError) {
+                return TextButton(
+                  onPressed: () => setState(() {
+                    _history = widget.loadHistory(_analysisId);
+                  }),
+                  child: const Text('Повторить загрузку истории'),
+                );
+              }
+              final versions = snapshot.data!;
+              if (versions.length < 2) {
+                return const ListTile(
+                  title: Text('Предыдущих анализов пока нет.'),
+                );
+              }
+              return Column(
+                children: [
+                  for (final (index, item) in versions.indexed)
+                    if (item['analysis_id'] != _analysisId)
+                      ListTile(
+                        title: Text(
+                          'Анализ ${versions.length - index} · ${item['score_percent']}%',
+                        ),
+                        subtitle: Text(item['decision'] as String),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: _busy ? null : () => _openArchivedAnalysis(item),
+                      ),
+                ],
+              );
+            },
+          ),
+      ],
+    );
+  }
+
+  Future<void> _openArchivedAnalysis(Map<String, dynamic> item) async {
+    final result = widget.loadResult(item['analysis_id'] as String);
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Предыдущий анализ'),
+        content: SizedBox(
+          width: 580,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('Решение HR: ${item['decision']}'),
+                if (item['note'] case final String note when note.isNotEmpty)
+                  SelectableText(note),
+                FutureBuilder(
+                  future: result,
+                  builder: (context, snapshot) {
+                    if (snapshot.hasError) {
+                      return const Text(
+                        'Не удалось открыть предыдущий анализ.',
+                      );
+                    }
+                    if (!snapshot.hasData)
+                      return const LinearProgressIndicator();
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        widget.resultBuilder(snapshot.data!),
+                        if (snapshot.data!['resume_text']
+                            case final String text)
+                          ExpansionTile(
+                            title: const Text('Текст резюме'),
+                            children: [SelectableText(text)],
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Закрыть'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_busy,
+    child: Scaffold(
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+                child: WorkspaceHeading(title: _candidateName(_candidate)),
+              ),
+              Expanded(
+                child: FutureBuilder(
+                  future: _result,
+                  builder: (context, snapshot) {
+                    if (snapshot.connectionState != ConnectionState.done) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+                    if (snapshot.hasError) {
+                      return Center(
+                        child: TextButton(
+                          onPressed: () => setState(() {
+                            _result = widget.loadResult(_analysisId);
+                          }),
+                          child: const Text(
+                            'Не удалось открыть анализ. Повторить',
+                          ),
+                        ),
+                      );
+                    }
+                    final result = snapshot.data!;
+                    return ListView(
+                      padding: const EdgeInsets.all(24),
+                      children: [
+                        Text(_statuses[_candidate['status']]!),
+                        if (widget.reanalyze != null) ...[
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: OutlinedButton.icon(
+                              onPressed: _busy ? null : _replaceResume,
+                              icon: const Icon(Icons.upload_file_outlined),
+                              label: Text(
+                                _reanalyzing
+                                    ? 'Анализируем новое резюме…'
+                                    : 'Загрузить новое резюме',
+                              ),
+                            ),
+                          ),
+                          if (_reanalyzing) const LinearProgressIndicator(),
+                          _analysisHistory(),
+                        ],
+                        DropdownButton<String>(
+                          value: _decision,
+                          items: [
+                            for (final item in _decisions)
+                              DropdownMenuItem(value: item, child: Text(item)),
+                          ],
+                          onChanged: _busy
+                              ? null
+                              : (value) => setState(() {
+                                  _decision = value!;
+                                  _saved = false;
+                                  _error = null;
+                                }),
+                        ),
+                        TextField(
+                          controller: _note,
+                          readOnly: _busy,
+                          onChanged: (_) {
+                            if (_saved || _error != null) {
+                              setState(() {
+                                _saved = false;
+                                _error = null;
+                              });
+                            }
+                          },
+                          maxLength: 3000,
+                          minLines: 2,
+                          maxLines: 5,
+                          decoration: const InputDecoration(
+                            labelText: 'Комментарий HR',
+                          ),
+                        ),
+                        if (_error case final error?) Text(error),
+                        if (_saved) const Text('Решение сохранено'),
+                        FilledButton(
+                          onPressed: _busy ? null : _save,
+                          child: const Text('Сохранить решение'),
+                        ),
+                        widget.resultBuilder(result),
+                        for (final section in {
+                          'matches': 'Совпадения',
+                          'gaps': 'Пробелы',
+                          'questions': 'Вопросы',
+                        }.entries)
+                          if (result[section.key] case final List items
+                              when items.isNotEmpty)
+                            ExpansionTile(
+                              title: Text(section.value),
+                              children: [
+                                for (final item in items)
+                                  ListTile(title: Text(item as String)),
+                              ],
+                            ),
+                        if (result['summary'] case final String summary)
+                          ListTile(
+                            title: const Text('Вывод анализа'),
+                            subtitle: Text(summary),
+                          ),
+                        if (result['resume_text'] case final String resume)
+                          ExpansionTile(
+                            title: const Text('Текст резюме'),
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.all(16),
+                                child: SelectableText(resume),
+                              ),
+                            ],
+                          ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     ),
