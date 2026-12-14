@@ -1,14 +1,16 @@
-from uuid import UUID
+from uuid import UUID, uuid4
 import asyncio
 import hmac
 import json
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -63,8 +65,11 @@ async def worker(wake):
     while True:
         wake.clear()
         with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             task = db.execute(
-                "SELECT a.id,v.criteria,r.body FROM analyses a JOIN candidates c ON c.id=a.candidate_id "
+                "SELECT a.id,a.candidate_id,a.job_version,v.criteria,v.body AS vacancy,r.body,c.job_id,"
+                "c.name,j.owner,b.saved_id FROM analyses a JOIN candidates c ON c.id=a.candidate_id "
+                "JOIN jobs j ON j.id=c.job_id LEFT JOIN hr_batch_items b ON b.analysis_id=a.id "
                 "JOIN job_versions v ON v.job_id=c.job_id AND v.version=a.job_version "
                 "JOIN resume_versions r ON r.candidate_id=c.id AND r.version=a.resume_version "
                 "WHERE a.status='queued' ORDER BY a.id LIMIT 1"
@@ -75,12 +80,19 @@ async def worker(wake):
             await wake.wait()
             continue
         try:
+            if task["saved_id"] is not None:
+                await asyncio.to_thread(publish_batch_analysis, task)
+                continue
             score, result = await ai.analyze(json.loads(task["criteria"]), task["body"])
             with connect() as db:
                 db.execute("UPDATE analyses SET status='done',score=?,result=?,updated=CURRENT_TIMESTAMP WHERE id=?",
                            (score, json.dumps(result, ensure_ascii=False), task["id"]))
         except Exception as exc:
-            message = str(exc) if isinstance(exc, ai.AIError) else "Анализ прерван. Повторите попытку."
+            message = "Анализ прерван. Повторите попытку."
+            if isinstance(exc, ai.AIError):
+                message = str(exc)
+            elif isinstance(exc, HTTPException) and isinstance(exc.detail, str):
+                message = exc.detail
             with connect() as db:
                 db.execute("UPDATE analyses SET status='error',error=?,updated=CURRENT_TIMESTAMP WHERE id=?", (message, task["id"]))
 
@@ -201,7 +213,8 @@ class Generation(Input):
 
 @app.get("/api/info")
 def info():
-    return {"demo": DEMO, "model": ai.MODEL, "version": app.version}
+    return {"demo": DEMO, "model": ai.MODEL, "version": app.version,
+            "resume_external": ai_module.load_settings().mode == "live"}
 
 
 @app.post("/api/login")
@@ -485,12 +498,180 @@ class JobAnalysisInput(Input):
     candidate_name: str = Field(default="", max_length=120)
 
 
+def resume_name(text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()][:8]
+    label = re.compile(r"^(?:ф\.?\s*и\.?\s*о\.?|имя|name)\s*[:–—-]\s*", re.I)
+    heading = re.compile(r"^(?:резюме|curriculum vitae|resume|cv)(?:\s|:|$)", re.I)
+    named_lines = [label.sub("", line, count=1) for line in lines if label.match(line)]
+    for line in named_lines + [line for line in lines[:3] if not heading.match(line)]:
+        name = re.split(r"\s+[-–—]\s+", line, maxsplit=1)[0].strip()
+        words = name.split()
+        if len(name) <= 120 and 2 <= len(words) <= 3 and all(
+            word[0].isupper() and all(char.isalpha() or char == "-" for char in word)
+            for word in words
+        ):
+            return name
+    return ""
+
+
+def publish_batch_analysis(task):
+    payload = saved.AnalysisInput(
+        resume_text=task["body"],
+        candidate_name=resume_name(task["body"]),
+        vacancy_text=task["vacancy"],
+        criteria=[{"id": f"c{i}", **criterion}
+                  for i, criterion in enumerate(json.loads(task["criteria"]), 1)],
+    )
+    result = saved.prepare_saved_analysis(
+        payload, job_id=task["job_id"], job_version=task["job_version"],
+        analysis_id=UUID(task["saved_id"]),
+    )
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM analyses WHERE id=?", (task["id"],)).fetchone():
+            return
+        saved.insert_saved_analysis(db, result, task["owner"])
+        db.execute(
+            "UPDATE analyses SET status='done', score=?, result=?, updated=CURRENT_TIMESTAMP WHERE id=?",
+            (result.score_percent, result.model_dump_json(), task["id"]),
+        )
+        db.execute("UPDATE candidates SET name=? WHERE id=?", (result.candidate_name, task["candidate_id"]))
+
+
+def batch_snapshot(db, job_id, batch_id):
+    return {
+        "id": batch_id,
+        "items": [dict(row) for row in db.execute(
+            """
+            SELECT b.position,b.filename,COALESCE(a.status,'invalid') AS status,
+                   COALESCE(a.error,b.error) AS error,c.name AS candidate_name,a.score AS score_percent,
+                   d.id AS analysis_id
+            FROM hr_batch_items b
+            LEFT JOIN analyses a ON a.id=b.analysis_id
+            LEFT JOIN candidates c ON c.id=a.candidate_id
+            LEFT JOIN demo_analyses d ON d.id=b.saved_id
+            WHERE b.job_id=? AND b.batch_id=? ORDER BY b.position
+            """,
+            (job_id, batch_id),
+        )],
+    }
+
+
+def stage_hr_batch(job_id, batch_id, user, files, drafts, consent):
+    if ai_module.load_settings().mode == "live" and not consent:
+        raise HTTPException(422, "Подтвердите передачу текста внешнему ИИ.")
+    if not 1 <= len(files) <= 20:
+        raise HTTPException(422, "Загрузите от 1 до 20 резюме за раз.")
+    with connect() as db:
+        job_for(db, job_id, user)
+        existing = batch_snapshot(db, job_id, batch_id)
+        if existing["items"]:
+            return existing
+    positions = {str(i) for i in range(len(files))}
+    try:
+        edits = json.loads(drafts)
+        if not isinstance(edits, dict) or any(
+            key not in positions or not isinstance(value, str)
+            for key, value in edits.items()
+        ):
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(422, "Не удалось прочитать правки резюме.") from None
+    prepared = []
+    for position, file in enumerate(files):
+        try:
+            filename, raw, body = read_upload(file)
+            body = edits.get(str(position), body).strip()
+            if not 1 <= len(body) <= MAX_TEXT:
+                raise ValueError("Текст должен содержать от 1 до 30 000 символов.")
+            prepared.append((filename, raw, body, None))
+        except ValueError as exc:
+            prepared.append((file.filename or "Файл", None, None, str(exc)))
+
+    model = ai_module.load_settings().model
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job = job_for(db, job_id, user)
+        existing = batch_snapshot(db, job_id, batch_id)
+        if existing["items"]:
+            return existing
+        if not json.loads(job["criteria"]):
+            raise HTTPException(422, "Добавьте и сохраните подтверждённые критерии вакансии.")
+        for position, (filename, raw, body, error) in enumerate(prepared):
+            analysis_id = result_id = None
+            if error is None:
+                candidate_id = db.execute(
+                    "INSERT INTO candidates(job_id,name,filename,original) VALUES(?,?,?,?)",
+                    (job_id, filename, filename, raw),
+                ).lastrowid
+                db.execute("INSERT INTO resume_versions VALUES(?,1,?)", (candidate_id, body))
+                analysis_id = db.execute(
+                    "INSERT INTO analyses(candidate_id,job_version,resume_version,status,model,prompt_version) "
+                    "VALUES(?,?,1,'queued',?,?)",
+                    (candidate_id, job["version"], model, ai.TEMPLATE),
+                ).lastrowid
+                result_id = str(uuid4())
+            db.execute("INSERT INTO hr_batch_items VALUES(?,?,?,?,?,?,?)",
+                       (job_id, batch_id, position, filename, analysis_id, result_id, error))
+        return batch_snapshot(db, job_id, batch_id)
+
+
+@app.post("/api/hr/jobs/{job_id}/batches/{batch_id}")
+async def submit_hr_batch(job_id: int, batch_id: UUID, user: HR, request: Request,
+                          files: Annotated[list[UploadFile], File()],
+                          drafts: Annotated[str, Form()] = "{}",
+                          consent: Annotated[bool, Form()] = False):
+    batch = await run_in_threadpool(stage_hr_batch, job_id, str(batch_id), user, files, drafts, consent)
+    request.app.state.wake.set()
+    return batch
+
+
+@app.get("/api/hr/jobs/{job_id}/batch")
+def latest_hr_batch(job_id: int, user: HR):
+    with connect() as db:
+        job_for(db, job_id, user)
+        row = db.execute(
+            "SELECT batch_id FROM hr_batch_items WHERE job_id=? ORDER BY rowid DESC LIMIT 1", (job_id,)
+        ).fetchone()
+        return batch_snapshot(db, job_id, row["batch_id"]) if row else None
+
+
+@app.get("/api/hr/jobs/{job_id}/batches/{batch_id}")
+def get_hr_batch(job_id: int, batch_id: UUID, user: HR):
+    with connect() as db:
+        job_for(db, job_id, user)
+        batch = batch_snapshot(db, job_id, str(batch_id))
+        return batch if batch["items"] else not_found()
+
+
+@app.post("/api/hr/jobs/{job_id}/batches/{batch_id}/retry")
+async def retry_hr_batch(job_id: int, batch_id: UUID, user: HR, request: Request,
+                         consent: Annotated[bool, Form()] = False):
+    if ai_module.load_settings().mode == "live" and not consent:
+        raise HTTPException(422, "Подтвердите передачу текста внешнему ИИ.")
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job_for(db, job_id, user)
+        batch = batch_snapshot(db, job_id, str(batch_id))
+        if not batch["items"]:
+            not_found()
+        db.execute(
+            "UPDATE analyses SET status='queued',error=NULL,updated=CURRENT_TIMESTAMP WHERE status='error' "
+            "AND id IN (SELECT analysis_id FROM hr_batch_items WHERE job_id=? AND batch_id=?)",
+            (job_id, str(batch_id)),
+        )
+        batch = batch_snapshot(db, job_id, str(batch_id))
+    request.app.state.wake.set()
+    return batch
+
+
 @app.post("/api/hr/jobs/{job_id}/analyses", response_model=saved.SavedAnalysis, status_code=201)
 def analyze_hr_job(job_id: int, payload: JobAnalysisInput, user: HR):
     with connect() as db:
         job = job_json(job_for(db, job_id, user))
     analysis = saved.AnalysisInput(
-        **payload.model_dump(),
+        resume_text=payload.resume_text,
+        candidate_name=payload.candidate_name.strip() or resume_name(payload.resume_text),
         vacancy_text=job["body"],
         criteria=[{"id": f"c{index}", **criterion} for index, criterion in enumerate(job["criteria"], 1)],
     )

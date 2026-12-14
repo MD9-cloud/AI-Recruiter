@@ -1,14 +1,19 @@
 import asyncio
+import json
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
+from uuid import uuid4
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from server import ai, storage
+from server import demo_analysis as saved
 from server.backup import backup
 from server.main import app
 from tests.control_data import JOBS, build
@@ -20,6 +25,83 @@ def login(client, username, password):
 
 
 class Acceptance(unittest.TestCase):
+    def test_hr_batch_uses_background_queue_and_saved_results(self):
+        started = Event()
+        release = Event()
+        fail_once = True
+        prepare = saved.prepare_saved_analysis
+
+        def delayed_analysis(payload, **kwargs):
+            nonlocal fail_once
+            if payload.candidate_name == "Анна Орлова":
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("Test did not release queue")
+            elif fail_once:
+                fail_once = False
+                raise HTTPException(502, "Временная ошибка ИИ.")
+            return prepare(payload, **kwargs)
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(storage, "DB", Path(temporary) / "batch.sqlite3"),
+            patch.object(saved, "prepare_saved_analysis", side_effect=delayed_analysis),
+        ):
+            with TestClient(app) as client:
+                hr = login(client, "hr", "RecruiterDemo2026!")
+                job = client.post("/api/jobs", headers=hr, json={
+                    "title": "Python", "body": "Python",
+                    "criteria": [{"text": "Python", "weight": 2, "required": True}],
+                }).json()["id"]
+                root = f"/api/hr/jobs/{job}"
+                route = f"{root}/batches/{uuid4()}"
+                files = [
+                    ("files", ("first.txt", b"Original text.")),
+                    ("files", ("broken.pdf", b"Not a PDF.")),
+                    ("files", ("anonymous.txt", b"Worked with Python.")),
+                ]
+                data = {"drafts": json.dumps({"0": "Анна Орлова — разработчик\nПишу на Python."})}
+
+                def wait_for_statuses(expected):
+                    deadline = time.monotonic() + 8
+                    while True:
+                        batch = client.get(route, headers=hr).json()
+                        statuses = [item["status"] for item in batch["items"]]
+                        if statuses == expected:
+                            return batch
+                        self.assertLess(time.monotonic(), deadline, batch)
+                        time.sleep(.025)
+
+                try:
+                    response = client.post(route, headers=hr, files=files, data=data)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(
+                        [item["status"] for item in response.json()["items"]],
+                        ["queued", "invalid", "queued"],
+                    )
+                    self.assertTrue(started.wait(5))
+                    active = wait_for_statuses(["running", "invalid", "queued"])
+                    self.assertEqual(client.get(root + "/batch", headers=hr).json(), active)
+                    self.assertEqual(client.post(route, headers=hr, files=files, data=data).json(), active)
+                finally:
+                    release.set()
+
+                wait_for_statuses(["done", "invalid", "error"])
+                self.assertEqual(client.post(route + "/retry", headers=hr).status_code, 200)
+                batch = wait_for_statuses(["done", "invalid", "done"])
+                rows = client.get(root + "/candidates", headers=hr).json()
+                self.assertEqual(len(rows), 2)
+                self.assertEqual({row["candidate_name"] for row in rows},
+                                 {"Анна Орлова", "Неизвестный кандидат 1"})
+                key = batch["items"][0]["analysis_id"]
+                result = client.get(f"/api/hr/analyses/{key}", headers=hr).json()
+                self.assertIn("Пишу на Python.", result["resume_text"])
+                self.assertEqual(len(client.get("/api/hr/analyses", headers=hr).json()), 2)
+                self.assertEqual(client.delete("/api/hr/analyses", headers=hr).status_code, 204)
+                cleared = client.get(route, headers=hr).json()
+                self.assertEqual(cleared["items"][0]["status"], "done")
+                self.assertIsNone(cleared["items"][0]["analysis_id"])
+
     def test_demo(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -3,12 +3,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as web;
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import 'candidates_screen.dart';
 import 'jobs_screen.dart';
+import 'workspace_heading.dart';
 
 const _apiBase = String.fromEnvironment(
   'API_BASE_URL',
@@ -489,6 +491,11 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
   List<web.File> _selectedResumeFiles = const [];
   final _resumeDrafts = <web.File, String>{};
   final _batchResults = <web.File, ({String label, String? analysisId})>{};
+  Map<String, dynamic>? _serverBatch;
+  Timer? _batchPoll;
+  int _batchWatch = 0;
+  String? _batchSubmissionId;
+  String? _batchStatusError;
   late Future<List<Map<String, dynamic>>> _jobs;
   final _id = TextEditingController();
   final _client = http.Client();
@@ -532,21 +539,18 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
 
   @override
   void dispose() {
+    _batchPoll?.cancel();
     _client.close();
     _resume.dispose();
     _id.dispose();
     super.dispose();
   }
 
-  Future<http.Response> _createAnalysis(
-    Object? jobId,
-    String resume,
-    String name,
-  ) => _client
+  Future<http.Response> _createAnalysis(Object? jobId, String resume) => _client
       .post(
         Uri.parse('$_apiBase/api/hr/jobs/$jobId/analyses'),
         headers: {..._auth, 'Content-Type': 'application/json'},
-        body: jsonEncode({'resume_text': resume, 'candidate_name': name}),
+        body: jsonEncode({'resume_text': resume}),
       )
       .timeout(const Duration(seconds: 140));
 
@@ -601,11 +605,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
       final endpoint = Uri.parse('$_apiBase/api/hr/analyses');
       final http.Response response;
       if (create) {
-        response = await _createAnalysis(
-          job!['id'],
-          resume,
-          _resumeName(resume) ?? '',
-        );
+        response = await _createAnalysis(job!['id'], resume);
       } else {
         final url = endpoint.replace(
           pathSegments: [...endpoint.pathSegments, id],
@@ -632,6 +632,13 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
         }
         _id.text = data['analysis_id'] as String;
       });
+      unawaited(
+        Navigator.of(context).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => _OpenedAnalysisScreen(result: data),
+          ),
+        ),
+      );
     } on TimeoutException {
       if (mounted) setState(() => _error = 'Сервер не ответил вовремя.');
     } on http.ClientException {
@@ -694,7 +701,11 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                     _error = null;
                   }
                 });
-                if (job != null || previousJob == null) return;
+                if (job != null) {
+                  if (job['id'] != previousJob?['id']) _watchLatestBatch();
+                  return;
+                }
+                if (previousJob == null) return;
                 try {
                   final jobs = await refreshedJobs;
                   if (!mounted || !identical(_selectedJob, previousJob)) {
@@ -710,6 +721,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                       _result = null;
                     }
                   });
+                  if (updated == null) _watchLatestBatch();
                 } on Exception {
                   // The vacancy list already shows a retry action.
                 }
@@ -796,14 +808,17 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                   ],
                   onChanged: _loading
                       ? null
-                      : (id) => setState(() {
-                          _selectedJob = jobs.firstWhere(
-                            (job) => job['id'] == id,
-                          );
-                          _batchResults.clear();
-                          _error = null;
-                          _result = null;
-                        }),
+                      : (id) {
+                          setState(() {
+                            _selectedJob = jobs.firstWhere(
+                              (job) => job['id'] == id,
+                            );
+                            _batchResults.clear();
+                            _error = null;
+                            _result = null;
+                          });
+                          _watchLatestBatch();
+                        },
                 );
               },
             ),
@@ -855,6 +870,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                               _selectedResumeFiles.removeAt(index);
                               _resumeDrafts.remove(file);
                               _batchResults.remove(file);
+                              _batchSubmissionId = null;
                               _error = null;
                             }),
                       icon: const Icon(Icons.close),
@@ -862,14 +878,17 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                   ),
                 ),
               FilledButton(
-                onPressed: _loading || batchComplete ? null : _analyzeBatch,
+                onPressed:
+                    _loading || batchComplete || _isBatchActive(_serverBatch)
+                    ? null
+                    : () => _analyzeBatch(),
                 child: Text(
                   batchComplete
                       ? 'Все резюме проанализированы'
                       : 'Анализировать все',
                 ),
               ),
-            ] else ...[
+            ] else if (_serverBatch == null || _previewFile != null) ...[
               TextField(
                 controller: _resume,
                 readOnly: _loading,
@@ -905,10 +924,17 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                 child: const Text('Анализировать'),
               ),
             ],
+            if ((_serverBatch != null &&
+                    (!multipleResumes || _isBatchActive(_serverBatch))) ||
+                _batchStatusError != null) ...[
+              const SizedBox(height: 16),
+              _batchPanel(),
+            ],
             ValueListenableBuilder<TextEditingValue>(
               valueListenable: _resume,
               builder: (context, resume, _) {
                 if (!multipleResumes &&
+                    _serverBatch == null &&
                     _previewFile == null &&
                     resume.text.isEmpty &&
                     result == null) {
@@ -946,7 +972,6 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
               ),
-            if (result != null) _AnalysisResult(result: result),
           ],
         ),
       ),
@@ -963,112 +988,304 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
     );
   }
 
-  Future<void> _analyzeBatch() async {
-    final job = _selectedJob;
-    final validationError = job == null
-        ? 'Выберите вакансию вверху страницы.'
-        : (job['criteria'] as List).isEmpty
-        ? 'Добавьте и сохраните критерии в разделе «Вакансии».'
-        : null;
-    if (validationError != null) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(validationError)));
-      return;
-    }
-    final jobId = job!['id'];
-    final files = _selectedResumeFiles
-        .where((file) => _batchResults[file]?.analysisId == null)
+  List<Map<String, dynamic>> _batchItems(Map<String, dynamic>? batch) =>
+      (batch?['items'] as List? ?? const []).cast<Map<String, dynamic>>();
+
+  bool _isBatchActive(Map<String, dynamic>? batch) => _batchItems(batch)
+      .any((item) => item['status'] == 'queued' || item['status'] == 'running');
+
+  void _stopBatchWatch() {
+    _batchWatch++;
+    _batchPoll?.cancel();
+  }
+
+  void _watchLatestBatch() {
+    _stopBatchWatch();
+    setState(() {
+      _serverBatch = null;
+      _batchStatusError = null;
+      _batchSubmissionId = null;
+    });
+    unawaited(_refreshBatch());
+  }
+
+  void _showBatch(Map<String, dynamic>? batch) {
+    final previous = _batchItems(_serverBatch)
+        .map((item) => item['analysis_id'])
+        .whereType<String>()
+        .toSet();
+    final completed = _batchItems(batch)
+        .map((item) => item['analysis_id'])
+        .whereType<String>()
         .toList();
     setState(() {
-      _loading = true;
-      _error = null;
-      _result = null;
-      _id.clear();
-      for (final file in files) {
-        _batchResults[file] = (label: 'В очереди', analysisId: null);
+      _serverBatch = batch;
+      _batchStatusError = null;
+      if (completed.any((id) => !previous.contains(id))) {
+        _history = _loadHistory();
+        if (_id.text.trim().isEmpty || previous.contains(_id.text.trim())) {
+          _id.text = completed.last;
+        }
       }
     });
+    _batchPoll?.cancel();
+    if (_isBatchActive(batch)) {
+      _batchPoll = Timer(const Duration(seconds: 2), _refreshBatch);
+    }
+  }
 
-    var saved = false;
+  Future<void> _refreshBatch() async {
+    final jobId = _selectedJob?['id'];
+    if (jobId == null) return;
+    final watch = ++_batchWatch;
+    final id = _serverBatch?['id'];
+    final path = id == null ? 'batch' : 'batches/$id';
     try {
-      for (final file in files) {
-        if (!mounted) return;
-        setState(() {
-          _batchResults[file] = (label: 'Анализируется', analysisId: null);
-        });
-        String label;
-        Map<String, dynamic>? result;
-        try {
-          final resume = _resumeDrafts[file] ?? await _extractResume(file);
-          if (!mounted) return;
-          final name = _resumeName(resume) ?? '';
-          final response = await _createAnalysis(jobId, resume, name);
-          result = _readAnalysis(response, 201);
-          final candidate = result['candidate_name'] ?? 'Кандидат без имени';
-          label = 'Готово · $candidate · ${result['score_percent']}%';
-          saved = true;
-        } on FormatException catch (error) {
-          label = 'Ошибка: ${error.message}';
-        } on TimeoutException {
-          label =
-              'Сервер не ответил вовремя. Проверьте историю перед повтором.';
-        } on http.ClientException {
-          label = 'Не удалось связаться с сервером.';
-        }
-        if (!mounted) return;
-        final analysisId = result?['analysis_id'] as String?;
-        setState(() {
-          _batchResults[file] = (label: label, analysisId: analysisId);
-          if (analysisId != null) {
-            _id.text = analysisId;
-            _result = result;
-          }
-        });
+      final response = await _client
+          .get(
+            Uri.parse('$_apiBase/api/hr/jobs/$jobId/$path').replace(
+              queryParameters: {
+                'refresh': DateTime.now().microsecondsSinceEpoch.toString(),
+              },
+            ),
+            headers: _auth,
+          )
+          .timeout(const Duration(seconds: 10));
+      if (!mounted || watch != _batchWatch) return;
+      if (response.statusCode != 200) {
+        throw const FormatException('Не удалось получить состояние очереди.');
       }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _loading = false;
-          if (saved) _history = _loadHistory();
-        });
+      final data = jsonDecode(utf8.decode(response.bodyBytes));
+      _showBatch(data as Map<String, dynamic>?);
+    } on Exception {
+      if (!mounted || watch != _batchWatch) return;
+      setState(() {
+        _batchStatusError = 'Не удалось обновить статусы очереди.';
+      });
+      if (_isBatchActive(_serverBatch)) {
+        _batchPoll = Timer(const Duration(seconds: 5), _refreshBatch);
       }
     }
   }
 
-  String? _resumeName(String resume) {
-    final lines = const LineSplitter()
-        .convert(resume)
-        .map((line) => line.trim())
-        .where((line) => line.isNotEmpty);
-    final prefix = RegExp(
-      r'^(?:ф\.?\s*и\.?\s*о\.?|имя|name)\s*[:–—-]\s*',
-      caseSensitive: false,
-    );
-    final name = RegExp(
-      r'^[\p{Lu}][\p{L}\p{M}-]*(?:\s+[\p{Lu}][\p{L}\p{M}-]*){1,2}$',
-      unicode: true,
-    );
-    for (final line in lines.take(8)) {
-      if (!prefix.hasMatch(line)) continue;
-      final candidate = line
-          .replaceFirst(prefix, '')
-          .split(RegExp(r'\s+[-–—]\s+'))
-          .first
-          .trim();
-      if (candidate.length <= 120 && name.hasMatch(candidate)) return candidate;
+  Future<bool> _confirmBatchProcessing() async {
+    final response = await _client
+        .get(Uri.parse('$_apiBase/api/info'))
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw const FormatException('Не удалось проверить режим анализа.');
     }
-    for (final line in lines.take(3)) {
-      if (RegExp(
-        r'^(?:резюме|curriculum vitae|resume|cv)(?:\s|:|$)',
-        caseSensitive: false,
-      ).hasMatch(line)) {
-        continue;
+    final info = jsonDecode(utf8.decode(response.bodyBytes));
+    if (info is! Map || info['resume_external'] != true) return true;
+    if (!mounted) return false;
+    return await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Передача текста резюме'),
+            content: const Text(
+              'Для анализа сервер отправит текст резюме внешнему ИИ.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Отмена'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Продолжить'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+  }
+
+  String _newBatchId() {
+    final random = Random.secure();
+    final hex = List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+  }
+
+  Future<void> _analyzeBatch({bool retry = false}) async {
+    final job = _selectedJob;
+    if (job == null || (!retry && (job['criteria'] as List).isEmpty)) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              job == null
+                  ? 'Выберите вакансию вверху страницы.'
+                  : 'Добавьте и сохраните критерии в разделе «Вакансии».',
+            ),
+          ),
+        );
+      return;
+    }
+    final files = _selectedResumeFiles
+        .where((file) => _batchResults[file]?.analysisId == null)
+        .toList();
+    final batchId = retry
+        ? _serverBatch!['id'] as String
+        : _batchSubmissionId ??= _newBatchId();
+    _stopBatchWatch();
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    var submitted = false;
+    try {
+      if (!await _confirmBatchProcessing() || !mounted) return;
+      final form = web.FormData()..append('consent', 'true');
+      if (!retry) {
+        final drafts = <String, String>{};
+        for (final (index, file) in files.indexed) {
+          form.appendBlob('files', file, file.name);
+          if (_resumeDrafts[file] case final text?) {
+            drafts[index.toString()] = text;
+          }
+        }
+        form.append('drafts', jsonEncode(drafts));
       }
-      final candidate = line.split(RegExp(r'\s+[-–—]\s+')).first.trim();
-      if (candidate.length <= 120 && name.hasMatch(candidate)) return candidate;
+      final data = await _postResumeForm(
+        "hr/jobs/${job['id']}/batches/$batchId${retry ? '/retry' : ''}",
+        form,
+        const Duration(minutes: 3),
+      );
+      if (!mounted) return;
+      if (data is! Map<String, dynamic> || data['items'] is! List) {
+        throw const FormatException(
+          'Сервер не подтвердил постановку в очередь.',
+        );
+      }
+      _showBatch(data);
+      submitted = true;
+      if (!retry) {
+        setState(() {
+          _selectedResumeFiles = const [];
+          _resumeDrafts.clear();
+          _batchResults.clear();
+          _batchSubmissionId = null;
+          _result = null;
+          if (_batchItems(data).every((item) => item['analysis_id'] == null)) {
+            _id.clear();
+          }
+        });
+      }
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on TimeoutException {
+      if (mounted) {
+        setState(
+          () => _error = 'Сервер не ответил вовремя. Можно повторить отправку.',
+        );
+      }
+    } on http.ClientException {
+      if (mounted) setState(() => _error = 'Не удалось связаться с сервером.');
+    } finally {
+      if (mounted) {
+        setState(() => _loading = false);
+        if (!submitted && _isBatchActive(_serverBatch)) {
+          _batchPoll = Timer(const Duration(seconds: 2), _refreshBatch);
+        }
+      }
     }
-    return null;
+  }
+
+  Widget _batchPanel() {
+    final items = _batchItems(_serverBatch);
+    final done = items.where((item) => item['analysis_id'] != null).length;
+    final removed = items
+        .where(
+          (item) => item['status'] == 'done' && item['analysis_id'] == null,
+        )
+        .length;
+    final failed = items
+        .where(
+          (item) => item['status'] == 'invalid' || item['status'] == 'error',
+        )
+        .length;
+    final summary = [
+      'Готово $done из ${items.length}',
+      if (failed > 0) 'Ошибок: $failed',
+      if (removed > 0) 'Удалено из истории: $removed',
+    ].join(' · ');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (items.isNotEmpty) ...[
+          Text(summary, style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          if (_isBatchActive(_serverBatch)) ...[
+            LinearProgressIndicator(
+              value: (done + failed + removed) / items.length,
+            ),
+            const SizedBox(height: 12),
+          ],
+          for (final item in items)
+            Card.outlined(
+              margin: const EdgeInsets.only(bottom: 8),
+              child: ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                leading: const Icon(Icons.description_outlined),
+                title: Text(item['filename'] as String),
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(switch (item['status']) {
+                      'queued' => 'В очереди',
+                      'running' => 'Обрабатывается',
+                      'done' when item['analysis_id'] == null =>
+                        'Результат удалён из истории',
+                      'done' =>
+                        'Готово · ${item['candidate_name']} · ${item['score_percent']}%',
+                      _ =>
+                        'Ошибка: ${item['error'] ?? 'Не удалось обработать резюме.'}',
+                    }),
+                    if (item['analysis_id'] case final String id) ...[
+                      SelectableText('ID: $id'),
+                      TextButton(
+                        onPressed: _loading
+                            ? null
+                            : () {
+                                _id.text = id;
+                                _request(create: false);
+                              },
+                        child: const Text('Открыть анализ'),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          if (items.any((item) => item['status'] == 'error'))
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton(
+                onPressed: _loading || _isBatchActive(_serverBatch)
+                    ? null
+                    : () => _analyzeBatch(retry: true),
+                child: const Text('Повторить анализ с ошибками'),
+              ),
+            ),
+        ],
+        if (_batchStatusError case final error?)
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(error),
+              TextButton(
+                onPressed: _loading ? null : _refreshBatch,
+                child: const Text('Обновить'),
+              ),
+            ],
+          ),
+      ],
+    );
   }
 
   Future<void> _uploadResume() async {
@@ -1093,6 +1310,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
     }
     if (total > 1) {
       setState(() {
+        _batchSubmissionId = null;
         if (preview != null) {
           _resumeDrafts[preview] = _resume.text.trim();
           _previewFile = null;
@@ -1135,8 +1353,26 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
       throw const FormatException('Файл превышает 10 МБ.');
     }
     final form = web.FormData()..appendBlob('file', file, file.name);
+    try {
+      final data = await _postResumeForm(
+        'hr/analyses/resume-text',
+        form,
+        const Duration(seconds: 30),
+      );
+      if (data is Map && data['text'] is String) return data['text'] as String;
+      throw const FormatException('Не удалось прочитать файл.');
+    } on TimeoutException {
+      throw const FormatException('Сервер не успел прочитать файл.');
+    }
+  }
+
+  Future<dynamic> _postResumeForm(
+    String path,
+    web.FormData form,
+    Duration timeout,
+  ) async {
     final request = web.HttpRequest()
-      ..open('POST', '$_apiBase/api/hr/analyses/resume-text')
+      ..open('POST', '$_apiBase/api/$path')
       ..setRequestHeader('Authorization', 'Bearer ${widget.token}');
     final finished = Future.any([
       request.onLoad.first,
@@ -1146,28 +1382,39 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
     ]);
     request.send(form);
     await finished.timeout(
-      const Duration(seconds: 30),
+      timeout,
       onTimeout: () {
         request.abort();
-        throw const FormatException('Сервер не успел прочитать файл.');
+        throw TimeoutException('Сервер не ответил вовремя.', timeout);
       },
     );
-    final data = jsonDecode(request.responseText ?? '');
-    if (request.status != 200 || data is! Map || data['text'] is! String) {
-      final detail = data is Map ? data['detail'] : null;
+    final dynamic data;
+    try {
+      data = jsonDecode(request.responseText ?? '');
+    } on FormatException {
       throw FormatException(
-        detail is String ? detail : 'Не удалось прочитать файл.',
+        'Сервер вернул неожиданный ответ (${request.status}).',
       );
     }
-    return data['text'] as String;
+    if (request.status != 200) {
+      final detail = data is Map ? data['detail'] : null;
+      throw FormatException(
+        detail is String ? detail : 'Ошибка сервера (${request.status}).',
+      );
+    }
+    return data;
   }
 
   void _clearCurrentAnalysis() {
+    _stopBatchWatch();
     setState(() {
       _previewFile = null;
       _selectedResumeFiles = const [];
       _resumeDrafts.clear();
       _batchResults.clear();
+      _serverBatch = null;
+      _batchSubmissionId = null;
+      _batchStatusError = null;
       _resume.clear();
       _id.clear();
       _result = null;
@@ -1209,6 +1456,7 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
         _id.clear();
         _history = _loadHistory();
       });
+      if (_serverBatch != null) unawaited(_refreshBatch());
     } on Exception {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1317,6 +1565,36 @@ class _RecruiterScreenState extends State<RecruiterScreen> {
           ),
         );
       },
+    );
+  }
+}
+
+class _OpenedAnalysisScreen extends StatelessWidget {
+  const _OpenedAnalysisScreen({required this.result});
+
+  final Map<String, dynamic> result;
+
+  @override
+  Widget build(BuildContext context) {
+    final name = (result['candidate_name'] as String?)?.trim();
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 760),
+            child: ListView(
+              padding: const EdgeInsets.all(24),
+              children: [
+                WorkspaceHeading(
+                  title: 'Результат анализа',
+                  subtitle: name == null || name.isEmpty ? null : name,
+                ),
+                _AnalysisResult(result: result),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

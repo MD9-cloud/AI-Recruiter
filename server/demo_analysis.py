@@ -127,7 +127,7 @@ def create_analysis(payload: AnalysisInput):
     return create_saved_analysis(payload, None)
 
 
-def create_saved_analysis(payload: AnalysisInput, owner_id: int | None, *, job_id=None, job_version=None):
+def prepare_saved_analysis(payload: AnalysisInput, *, job_id=None, job_version=None, analysis_id=None):
     criteria = {item.id: item for item in payload.criteria}
     if not criteria:
         raise HTTPException(422, "Добавьте хотя бы один подтверждённый HR критерий.")
@@ -140,9 +140,9 @@ def create_saved_analysis(payload: AnalysisInput, owner_id: int | None, *, job_i
     results_by_id = {row.criterion_id: row for row in result.criteria_results}
     result.criteria_results = [results_by_id[item_id] for item_id in criteria]
 
-    saved = SavedAnalysis(
+    return SavedAnalysis(
         **result.model_dump(),
-        analysis_id=uuid4(),
+        analysis_id=analysis_id or uuid4(),
         job_id=job_id,
         job_version=job_version,
         resume_text=payload.resume_text if job_id is not None else None,
@@ -157,18 +157,26 @@ def create_saved_analysis(payload: AnalysisInput, owner_id: int | None, *, job_i
             if row.status == "unconfirmed" and criteria[row.criterion_id].required
         ],
     )
+
+
+def insert_saved_analysis(db, saved: SavedAnalysis, owner_id: int | None):
+    if owner_id is not None and saved.job_id is not None and not saved.candidate_name:
+        prefix = "Неизвестный кандидат "
+        row = db.execute(
+            "SELECT COALESCE(MAX(CAST(substr(json_extract(result, '$.candidate_name'), ?) AS INTEGER)), 0) + 1 "
+            "FROM demo_analyses WHERE owner_id=? AND json_extract(result, '$.job_id')=? "
+            "AND json_extract(result, '$.candidate_name') GLOB ?",
+            (len(prefix) + 1, owner_id, saved.job_id, prefix + "[0-9]*"),
+        ).fetchone()
+        saved.candidate_name = f"{prefix}{row[0]}"
+    db.execute("INSERT INTO demo_analyses(id,result,owner_id) VALUES(?,?,?)", (str(saved.analysis_id), saved.model_dump_json(), owner_id))
+
+
+def create_saved_analysis(payload: AnalysisInput, owner_id: int | None, *, job_id=None, job_version=None):
+    saved = prepare_saved_analysis(payload, job_id=job_id, job_version=job_version)
     with connect() as db:
-        if owner_id is not None and job_id is not None and not saved.candidate_name:
-            prefix = "Неизвестный кандидат "
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT COALESCE(MAX(CAST(substr(json_extract(result, '$.candidate_name'), ?) AS INTEGER)), 0) + 1 "
-                "FROM demo_analyses WHERE owner_id=? AND json_extract(result, '$.job_id')=? "
-                "AND json_extract(result, '$.candidate_name') GLOB ?",
-                (len(prefix) + 1, owner_id, job_id, prefix + "[0-9]*"),
-            ).fetchone()
-            saved.candidate_name = f"{prefix}{row[0]}"
-        db.execute("INSERT INTO demo_analyses(id,result,owner_id) VALUES(?,?,?)", (str(saved.analysis_id), saved.model_dump_json(), owner_id))
+        db.execute("BEGIN IMMEDIATE")
+        insert_saved_analysis(db, saved, owner_id)
     return saved
 
 

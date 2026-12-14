@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS hr_analysis_decisions (
     decision TEXT NOT NULL,
     note TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hr_batch_items (
+    job_id INTEGER NOT NULL REFERENCES jobs ON DELETE CASCADE,
+    batch_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    filename TEXT NOT NULL,
+    analysis_id INTEGER UNIQUE REFERENCES analyses ON DELETE CASCADE,
+    saved_id TEXT UNIQUE,
+    error TEXT,
+    PRIMARY KEY(job_id,batch_id,position)
+);
 """
 
 SEED = [
