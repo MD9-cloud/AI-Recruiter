@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import secrets
 import sqlite3
@@ -112,6 +113,21 @@ def hash_password(password, salt=None):
     return f"{salt}:{digest.hex()}"
 
 
+def seed_demo_vacancies(db):
+    owner = db.execute("SELECT id FROM users WHERE login='hr'").fetchone()["id"]
+    catalog = {(row["title"], row["kind"]): {"id": row["id"], "version": row["version"]}
+               for row in db.execute("SELECT id,title,kind,version FROM knowledge")}
+    vacancies = json.loads(Path(__file__).with_name("demo_vacancies.json").read_text(encoding="utf-8"))
+    for vacancy in vacancies:
+        sources = [catalog[tuple(material)] for material in vacancy["source_materials"]]
+        job_id = db.execute("INSERT INTO jobs(owner) VALUES(?)", (owner,)).lastrowid
+        db.execute(
+            "INSERT INTO job_versions(job_id,version,title,body,criteria,sources) VALUES(?,1,?,?,?,?)",
+            (job_id, vacancy["title"], vacancy["body"],
+             json.dumps(vacancy["criteria"], ensure_ascii=False), json.dumps(sources)),
+        )
+
+
 def initialize():
     with connect() as db:
         db.execute("PRAGMA journal_mode=WAL")
@@ -136,6 +152,7 @@ def initialize():
                 ]:
                     db.execute("INSERT INTO users(login,password,role) VALUES(?,?,?)", (login, hash_password(password), role))
                 db.executemany("INSERT INTO knowledge(title,kind,body) VALUES(?,?,?)", SEED)
+                seed_demo_vacancies(db)
             else:
                 password = os.getenv("RECRUITER_ADMIN_PASSWORD", "")
                 if len(password) < 12:

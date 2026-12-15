@@ -163,6 +163,10 @@ class Acceptance(unittest.TestCase):
                     other = login(client, "other", "OtherDemoPass2026!")
                     entries = client.get("/api/knowledge", headers=hr).json()
                     self.assertEqual(len(entries), len(storage.SEED))
+                    demo_jobs = client.get("/api/jobs", headers=hr).json()
+                    self.assertEqual(len(demo_jobs), 7)
+                    self.assertTrue(all(job["criteria"] and job["sources"] for job in demo_jobs))
+                    self.assertEqual(client.get("/api/jobs", headers=other).json(), [])
                     self.assertEqual(client.put("/api/knowledge/1", headers=hr, json={}).status_code, 403)
                     response = client.put("/api/knowledge/1", headers=admin, json={
                         "title": entries[0]["title"], "kind": entries[0]["kind"], "body": entries[0]["body"],
@@ -234,7 +238,7 @@ class Acceptance(unittest.TestCase):
                     snapshot = backup(root / "backups")
                 with patch.object(storage, "DB", snapshot):
                     with TestClient(app) as client:
-                        self.assertEqual(len(client.get("/api/jobs", headers=hr).json()), 2)
+                        self.assertEqual(len(client.get("/api/jobs", headers=hr).json()), len(demo_jobs) + 2)
                         self.assertEqual(client.delete(candidate_path, headers=hr).status_code, 200)
                         self.assertEqual(client.get(candidate_path, headers=hr).status_code, 404)
 
