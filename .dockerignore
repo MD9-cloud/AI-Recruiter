@@ -1,0 +1,9 @@
+*
+!server/
+!server/**
+!ai_module/
+!ai_module/**
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/*.sqlite3*

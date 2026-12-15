@@ -40,7 +40,7 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
   final _extra = TextEditingController();
   final _title = TextEditingController();
   final _body = TextEditingController();
-  int? _selectedEntryId;
+  final _selectedEntryIds = <int>{};
   late Future<List<_KnowledgeEntry>> _knowledge;
   List<Map<String, int>> _sources = [];
   int? _savedJobId;
@@ -122,8 +122,8 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
 
   Future<void> _generate() async {
     if (_busy || !_form.currentState!.validate()) return;
-    final selectedId = _selectedEntryId;
-    if (selectedId == null) {
+    final selectedIds = _selectedEntryIds.toList();
+    if (selectedIds.isEmpty) {
       setState(() => _error = 'Выберите хотя бы одну запись из базы знаний.');
       return;
     }
@@ -161,7 +161,7 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
               'role': _role.text.trim(),
               'level': _level.text.trim(),
               'extra': _extra.text.trim(),
-              'ids': [selectedId],
+              'ids': selectedIds,
             }),
           )
           .timeout(const Duration(seconds: 135));
@@ -370,7 +370,7 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
       _extra.clear();
       _title.clear();
       _body.clear();
-      _selectedEntryId = null;
+      _selectedEntryIds.clear();
       _savedJobId = null;
       _sources = [];
       _hasDraft = false;
@@ -397,7 +397,10 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
                 return ListView(
                   padding: const EdgeInsets.all(24),
                   children: [
-                    const WorkspaceHeading(title: 'Черновик вакансии'),
+                    const WorkspaceHeading(
+                      title: 'Черновик вакансии',
+                      subtitle: 'Выберите материалы, затем проверьте и сохраните текст вакансии.',
+                    ),
                     const SizedBox(height: 24),
                     if (wide)
                       Row(
@@ -438,7 +441,10 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
               readOnly: _busy,
               maxLength: 200,
               decoration: const InputDecoration(
-                labelText: 'Должность',
+                labelText: 'Название вакансии',
+                hintText: 'Например, Backend-разработчик',
+                helperText: 'Так будет называться позиция в черновике.',
+                helperMaxLines: 2,
                 counterText: '',
               ),
               validator: (value) => value == null || value.trim().isEmpty
@@ -451,8 +457,11 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
               readOnly: _busy,
               maxLength: 100,
               decoration: const InputDecoration(
-                labelText: 'Уровень',
-                hintText: 'Например, Junior',
+                labelText: 'Уровень специалиста',
+                helperText:
+                    'Помогает подобрать сложность задач и требования к опыту.',
+                helperMaxLines: 2,
+                hintText: 'Например, стажёр, Junior, Middle или Senior',
                 counterText: '',
               ),
               validator: (value) => value == null || value.trim().isEmpty
@@ -460,7 +469,7 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
                   : null,
             ),
             const SizedBox(height: 20),
-            Text('База знаний', style: Theme.of(context).textTheme.titleMedium),
+            const WorkflowHeading(title: 'Материалы для черновика'),
             const SizedBox(height: 6),
             FutureBuilder(
               future: _knowledge,
@@ -494,30 +503,75 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    RadioGroup<int>(
-                      groupValue: _selectedEntryId,
-                      onChanged: (id) => setState(() {
-                        _selectedEntryId = id;
-                        _error = null;
-                      }),
-                      child: Column(
+                    const Text(
+                      'Отметьте материалы, которые ИИ должен учесть в вакансии. '
+                      'Можно выбрать несколько записей.',
+                    ),
+                    const SizedBox(height: 8),
+                    Text('Выбрано: ${_selectedEntryIds.length}'),
+                    for (final kind
+                        in entries.map((entry) => entry.kind).toSet())
+                      ExpansionTile(
+                        key: PageStorageKey(kind),
+                        initiallyExpanded: true,
+                        tilePadding: EdgeInsets.zero,
+                        title: Text(kind),
                         children: [
-                          for (final entry in entries)
-                            RadioListTile<int>(
+                          for (final entry in entries.where(
+                            (entry) => entry.kind == kind,
+                          ))
+                            ListTile(
                               contentPadding: EdgeInsets.zero,
-                              controlAffinity: ListTileControlAffinity.leading,
-                              value: entry.id,
-                              enabled: !_busy,
+                              leading: Checkbox(
+                                semanticLabel: 'Выбрать ${entry.title}',
+                                value: _selectedEntryIds.contains(entry.id),
+                                onChanged: _busy
+                                    ? null
+                                    : (selected) => setState(() {
+                                        if (selected == true) {
+                                          _selectedEntryIds.add(entry.id);
+                                        } else {
+                                          _selectedEntryIds.remove(entry.id);
+                                        }
+                                        _error = null;
+                                      }),
+                              ),
                               title: Text(entry.title),
                               subtitle: Text(
-                                '${entry.kind} · ${entry.body}',
+                                entry.body,
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
+                              ),
+                              onTap: _busy
+                                  ? null
+                                  : () => setState(() {
+                                      if (!_selectedEntryIds.remove(entry.id)) {
+                                        _selectedEntryIds.add(entry.id);
+                                      }
+                                      _error = null;
+                                    }),
+                              trailing: IconButton(
+                                tooltip: 'Читать материал полностью',
+                                icon: const Icon(Icons.article_outlined),
+                                onPressed: () => showDialog<void>(
+                                  context: context,
+                                  builder: (context) => AlertDialog(
+                                    title: Text(entry.title),
+                                    content: SingleChildScrollView(
+                                      child: SelectableText(entry.body),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () => Navigator.pop(context),
+                                        child: const Text('Закрыть'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ),
                         ],
                       ),
-                    ),
                     const SizedBox(height: 14),
                     TextField(
                       controller: _extra,
@@ -622,25 +676,31 @@ class _VacancyDraftScreenState extends State<VacancyDraftScreen> {
                 alignLabelWithHint: true,
               ),
             ),
+            const SizedBox(height: 8),
             if (_saved)
               const Padding(
                 padding: EdgeInsets.only(bottom: 8),
                 child: Text(
-                  'Вакансия сохранена. Критерии можно добавить в разделе «Вакансии».',
+                  'Вакансия сохранена. Теперь добавьте требования и задайте их важность.',
                 ),
               ),
             Wrap(
               spacing: 12,
               runSpacing: 8,
               children: [
+                if (_saved)
+                  FilledButton(
+                    onPressed: _busy
+                        ? null
+                        : () => Navigator.pop(context, _savedJobId),
+                    child: const Text('Настроить требования'),
+                  ),
                 FilledButton.icon(
                   onPressed: _busy || _saved
                       ? null
                       : () => _submitDraft(download: false),
                   icon: const Icon(Icons.save_outlined),
-                  label: Text(
-                    _saving ? 'Сохраняем…' : 'Сохранить как вакансию',
-                  ),
+                  label: Text(_saving ? 'Сохраняем…' : 'Сохранить вакансию'),
                 ),
                 OutlinedButton.icon(
                   onPressed: _busy ? null : () => _submitDraft(download: true),

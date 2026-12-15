@@ -41,6 +41,7 @@ class CandidatesScreen extends StatefulWidget {
 class _CandidatesScreenState extends State<CandidatesScreen> {
   late final _client = widget.client ?? http.Client();
   late Future<List<Map<String, dynamic>>> _candidates;
+  String _query = '';
   String? _decision;
   String? _status;
   bool _highestFirst = true;
@@ -157,7 +158,7 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
               child: WorkspaceHeading(
-                title: 'Кандидаты',
+                title: 'Результаты по кандидатам',
                 subtitle: widget.jobTitle,
               ),
             ),
@@ -187,7 +188,10 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
                             (row) =>
                                 (_decision == null ||
                                     row['decision'] == _decision) &&
-                                (_status == null || row['status'] == _status),
+                                (_status == null || row['status'] == _status) &&
+                                _candidateName(row)
+                                    .toLowerCase()
+                                    .contains(_query),
                           )
                           .toList()
                         ..sort((a, b) {
@@ -199,6 +203,15 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
                   return ListView(
                     padding: const EdgeInsets.all(24),
                     children: [
+                      TextField(
+                        decoration: const InputDecoration(
+                          labelText: 'Поиск по имени кандидата',
+                          prefixIcon: Icon(Icons.search),
+                        ),
+                        onChanged: (value) =>
+                            setState(() => _query = value.trim().toLowerCase()),
+                      ),
+                      const SizedBox(height: 8),
                       Wrap(
                         spacing: 16,
                         children: [
@@ -207,7 +220,7 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
                             items: [
                               const DropdownMenuItem(
                                 value: '',
-                                child: Text('Все статусы'),
+                                child: Text('Актуальность: все'),
                               ),
                               for (final entry in _statuses.entries)
                                 DropdownMenuItem(
@@ -224,7 +237,7 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
                             items: [
                               const DropdownMenuItem(
                                 value: '',
-                                child: Text('Все решения'),
+                                child: Text('Решение HR: все'),
                               ),
                               for (final item in _decisions)
                                 DropdownMenuItem(
@@ -252,11 +265,11 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
                           ),
                         ],
                       ),
+                      if (all.isNotEmpty)
+                        Text('Показано: ${rows.length} из ${all.length}'),
                       if (rows.isEmpty)
                         Text(
-                          all.isEmpty
-                              ? 'По этой вакансии пока нет анализов.'
-                              : 'По фильтрам ничего не найдено.',
+                          all.isEmpty ? 'По этой вакансии пока нет анализов.' : 'По запросу и выбранным фильтрам кандидатов нет.',
                         ),
                       if (rows.isNotEmpty) const SizedBox(height: 12),
                       for (final row in rows) _candidateTile(context, row),
@@ -270,6 +283,42 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
       ),
     ),
   );
+  final _deleting = <String>{};
+
+  Future<void> _deleteCandidate(Map<String, dynamic> row) async {
+    final id = row['analysis_id'] as String;
+    final confirmed = await confirmWorkspaceDeletion(
+      context,
+      title: 'Удалить кандидата «${_candidateName(row)}»?',
+      detail:
+          'Результаты анализа и решения HR по этому кандидату будут удалены.',
+    );
+    if (!mounted || !confirmed || _deleting.contains(id)) return;
+    setState(() => _deleting.add(id));
+    try {
+      final response = await _client
+          .delete(
+            Uri.parse('${widget.apiBase}/api/$_path/$id'),
+            headers: {'Authorization': 'Bearer ${widget.token}'},
+          )
+          .timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) throw const FormatException();
+      if (mounted) setState(() => _candidates = _load());
+    } on Exception {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Не удалось удалить кандидата. Обновите список и повторите.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _deleting.remove(id));
+    }
+  }
+
   Widget _candidateTile(BuildContext context, Map<String, dynamic> row) {
     final score = row['score_percent'] as num;
     final (background, accent) = switch (score) {
@@ -289,10 +338,22 @@ class _CandidatesScreenState extends State<CandidatesScreen> {
           "${_statuses[row['status']]} · ${row['decision']}\n"
           "Не подтверждено обязательных: ${row['missing_required'] ?? 0}",
         ),
-        trailing: Text(
-          '$percent%',
-          style: Theme.of(context).textTheme.titleMedium
-              ?.copyWith(color: accent, fontWeight: FontWeight.w700),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              '$percent%',
+              style: Theme.of(context).textTheme.titleMedium
+                  ?.copyWith(color: accent, fontWeight: FontWeight.w700),
+            ),
+            IconButton(
+              tooltip: 'Удалить кандидата',
+              onPressed: _deleting.contains(row['analysis_id'])
+                  ? null
+                  : () => _deleteCandidate(row),
+              icon: const Icon(Icons.delete_outline),
+            ),
+          ],
         ),
         onTap: () => _open(row),
       ),

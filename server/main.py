@@ -15,14 +15,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import StringConstraints, BaseModel, ConfigDict, Field
 
 from . import ai
 import ai_module
 
 from . import demo_analysis as saved
 from .files import MAX_BYTES, MAX_TEXT, extract, make_docx
-from .storage import DEMO, ROOT, connect, hash_password, initialize
+from .storage import DEMO, KNOWLEDGE_KINDS, ROOT, connect, hash_password, initialize
 
 DECISIONS = Literal["Не рассмотрен", "Пригласить", "Отказать", "Требует уточнения"]
 
@@ -113,7 +113,11 @@ async def lifespan(app):
 app = FastAPI(title="ИИ-Рекрутер", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:53144"],
+    allow_origins=[
+        "http://localhost:53144",
+        *(origin.strip().rstrip("/") for origin in os.getenv("RECRUITER_ALLOWED_ORIGINS", "").split(",")
+          if origin.strip()),
+    ],
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Content-Type", "Authorization"],
 )
@@ -160,11 +164,10 @@ class Input(BaseModel):
 
 class Login(Input):
     login: str = Field(min_length=1, max_length=100)
-    password: str = Field(min_length=1, max_length=256)
+    password: Annotated[str, StringConstraints(strip_whitespace=False, min_length=1, max_length=256)]
 
 
 class Account(Login):
-    password: str = Field(min_length=12, max_length=256)
     role: Literal["hr", "admin"] = "hr"
 
 
@@ -201,7 +204,7 @@ class Batch(Input):
 
 
 class Entry(Draft):
-    kind: Literal["Роль", "Задача", "Навык", "Технология", "Проект", "Квалификация"]
+    kind: Literal["Описание отдела", "Обязанности", "Условия работы"]
 
 
 class Generation(Input):
@@ -263,16 +266,23 @@ def remove_user(user_id: int, user: Admin):
     return {}
 
 
+def material_body(entry: Entry):
+    if ai.has_requirement_section(entry.title) or ai.has_requirement_section(entry.body):
+        raise HTTPException(422, "Требования к кандидату добавляются в редакторе вакансии.")
+    return entry.body
+
+
 @app.get("/api/knowledge")
 def knowledge(user: User):
     with connect() as db:
-        return [dict(row) for row in db.execute("SELECT * FROM knowledge ORDER BY id")]
+        rows = [dict(row) for row in db.execute("SELECT * FROM knowledge ORDER BY id")]
+        return rows if user["role"] == "admin" else [row for row in rows if row["kind"] in KNOWLEDGE_KINDS]
 
 
 @app.post("/api/knowledge")
 def create_entry(payload: Entry, user: Admin):
     with connect() as db:
-        cursor = db.execute("INSERT INTO knowledge(title,kind,body) VALUES(?,?,?)", (payload.title, payload.kind, payload.body))
+        cursor = db.execute("INSERT INTO knowledge(title,kind,body) VALUES(?,?,?)", (payload.title, payload.kind, material_body(payload)))
         return {"id": cursor.lastrowid}
 
 
@@ -280,7 +290,7 @@ def create_entry(payload: Entry, user: Admin):
 def update_entry(entry_id: int, payload: Entry, user: Admin):
     with connect() as db:
         cursor = db.execute("UPDATE knowledge SET title=?,kind=?,body=?,version=version+1 WHERE id=?",
-                            (payload.title, payload.kind, payload.body, entry_id))
+                            (payload.title, payload.kind, material_body(payload), entry_id))
         if not cursor.rowcount:
             not_found()
     return {}
@@ -300,7 +310,9 @@ async def generate(payload: Generation, user: HR):
         entries = []
         for entry_id in dict.fromkeys(payload.ids):
             row = db.execute("SELECT * FROM knowledge WHERE id=?", (entry_id,)).fetchone()
-            entries.append(dict(row or not_found()))
+            if row is None or row["kind"] not in KNOWLEDGE_KINDS:
+                not_found()
+            entries.append(dict(row))
     try:
         return await ai.generate(payload.role, payload.level, entries, payload.extra)
     except ai.AIError as exc:
@@ -377,8 +389,13 @@ def update_job(job_id: int, payload: Job, user: HR):
 @app.delete("/api/jobs/{job_id}")
 def delete_job(job_id: int, user: HR):
     with connect() as db:
-        if not db.execute("DELETE FROM jobs WHERE id=? AND owner=?", (job_id, user["id"])).rowcount:
-            not_found()
+        db.execute("BEGIN IMMEDIATE")
+        job_for(db, job_id, user)
+        db.execute(
+            "DELETE FROM demo_analyses WHERE owner_id=? AND json_extract(result,'$.job_id')=?",
+            (user["id"], job_id),
+        )
+        db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     return {}
 
 
@@ -494,6 +511,7 @@ def suggest_hr_job_criteria(payload: Body, user: HR):
 
 
 class JobAnalysisInput(Input):
+    consent: bool = False
     resume_text: str = Field(min_length=1, max_length=MAX_TEXT)
     candidate_name: str = Field(default="", max_length=120)
 
@@ -667,6 +685,8 @@ async def retry_hr_batch(job_id: int, batch_id: UUID, user: HR, request: Request
 
 @app.post("/api/hr/jobs/{job_id}/analyses", response_model=saved.SavedAnalysis, status_code=201)
 def analyze_hr_job(job_id: int, payload: JobAnalysisInput, user: HR):
+    if ai_module.load_settings().mode == "live" and not payload.consent:
+        raise HTTPException(422, "Подтвердите передачу текста внешнему ИИ.")
     with connect() as db:
         job = job_json(job_for(db, job_id, user))
     analysis = saved.AnalysisInput(
@@ -675,7 +695,12 @@ def analyze_hr_job(job_id: int, payload: JobAnalysisInput, user: HR):
         vacancy_text=job["body"],
         criteria=[{"id": f"c{index}", **criterion} for index, criterion in enumerate(job["criteria"], 1)],
     )
-    return saved.create_saved_analysis(analysis, user["id"], job_id=job_id, job_version=job["version"])
+    result = saved.prepare_saved_analysis(analysis, job_id=job_id, job_version=job["version"])
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job_for(db, job_id, user)
+        saved.insert_saved_analysis(db, result, user["id"])
+    return result
 
 
 def hr_candidate_rows(db, job, owner_id, *, root=None):
@@ -726,6 +751,26 @@ def require_current_analysis(versions, analysis_id):
 def hr_job_candidates(job_id: int, user: HR):
     with connect() as db:
         return hr_candidate_rows(db, job_for(db, job_id, user), user["id"])
+
+
+@app.delete("/api/hr/jobs/{job_id}/candidates/{analysis_id}")
+def delete_hr_candidate(job_id: int, analysis_id: UUID, user: HR):
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        job_for(db, job_id, user)
+        root = hr_candidate_root(db, job_id, user["id"], analysis_id)
+        db.execute(
+            "DELETE FROM candidates WHERE job_id=? AND id IN ("
+            "SELECT a.candidate_id FROM analyses a JOIN hr_batch_items b ON b.analysis_id=a.id "
+            "WHERE b.job_id=? AND b.saved_id=?)",
+            (job_id, job_id, root),
+        )
+        db.execute(
+            "DELETE FROM demo_analyses WHERE owner_id=? AND json_extract(result,'$.job_id')=? "
+            "AND (id=? OR candidate_root_id=?)",
+            (user["id"], job_id, root, root),
+        )
+    return {}
 
 
 @app.get("/api/hr/jobs/{job_id}/candidates/{analysis_id}/history")

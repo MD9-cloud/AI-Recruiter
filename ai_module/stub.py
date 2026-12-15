@@ -18,6 +18,23 @@ NEGATED_EXPERIENCE = re.compile(
 )
 
 
+_TECH = re.compile(r"(?<![a-z0-9])(?:[a-z][a-z0-9+#.]*)(?![a-z0-9])", re.I | re.ASCII)
+_IGNORED_TECH = {"api", "rest", "frontend", "backend", "middle", "senior", "junior", "ci", "cd"}
+_LEARNING = re.compile(r"учебн|курс|изучал|учился|tutorial|course", re.I)
+_DURATION = re.compile(
+    r"(?<![\d.])([1-9]\d?|одного|двух|тр[её]х|четыр[её]х|пяти)"
+    r"\s*(?:год(?:а|ов)?|лет|years?)\b", re.I,
+)
+_NUMBER_WORDS = {"одного": 1, "двух": 2, "трех": 3, "трёх": 3, "четырех": 4,
+                 "четырёх": 4, "пяти": 5}
+
+
+def _years(match: re.Match) -> int:
+    number = match[1].casefold()
+    return int(number) if number.isdigit() else _NUMBER_WORDS[number]
+_GENERIC = {"опыт", "работ", "разраб", "навык", "знани", "умени", "писать", "писал",
+            "коммер", "проект", "исполь", "практи", "требов", "текст", "автома"}
+
 def analyze(items: list[dict], resume: str) -> dict:
     texts = {item["text"].casefold(): item for item in items}
     if resume.strip() == CONTROL_RESUME and set(texts) == set(CONTROL):
@@ -32,31 +49,51 @@ def analyze(items: list[dict], resume: str) -> dict:
     sentences = [m.group(0).strip() for m in re.finditer(r"[^.!?\n]+[.!?]?", resume) if m.group(0).strip()]
     rows, matches, gaps = [], [], []
     for item in items:
-        keys = _keywords(item["text"])
-        best, hits = None, 0
+        criterion = item["text"]
+        keys = _keywords(criterion)
+        tech_options = [words for part in re.split(r"\bили\b", criterion, flags=re.I)
+                        if (words := _technologies(part))]
+        minimum = _DURATION.search(criterion)
+        best = None
+        rank = 0
         denied = False
         for sentence in sentences:
-            for clause in CLAUSE_BREAK.split(sentence):
+            negation = NEGATED_EXPERIENCE.search(sentence) or re.search(
+                r"\bне\s+(?:разрабат|писа)\w*", sentence, re.I,
+            )
+            for clause in CLAUSE_BREAK.split(sentence) if negation else [sentence]:
                 low = clause.casefold()
-                found = sum(1 for key in keys if key in low)
-                if found and NEGATED_EXPERIENCE.search(low):
+                tokens = _keywords(clause)
+                words = _technologies(clause)
+                tech = max(tech_options, key=lambda options: len(options & words) / len(options), default=set())
+                found = len(tech & words) if tech else len(keys & tokens)
+                if not found or (not tech and found < min(2, len(keys))):
+                    continue
+                if NEGATED_EXPERIENCE.search(low) or re.search(r"\bне\s+(?:разрабат|писа)\w*", low):
                     denied = True
                     continue
-                if found > hits:
-                    best, hits = clause.strip(), found
-        if keys and hits == len(keys):
-            status, reason = "confirmed", "Все ключевые слова критерия найдены в резюме."
-        elif hits:
-            status, reason = "partial", "Найдена только часть ключевых слов критерия."
+                duration = _DURATION.search(clause)
+                sufficient = not minimum or (duration and _years(duration) >= _years(minimum))
+                complete = found == len(tech or keys) and sufficient and not _LEARNING.search(low)
+                complex_requirement = bool(tech & {"fastapi", "django", "flask", "express"}) and "api" in criterion.casefold()
+                if complex_requirement and not re.search(r"разрабат|разработ|поддерж|реализ|созда|built|develop", low):
+                    complete = False
+                rating = 2 if complete else 1
+                if rating > rank:
+                    best, rank = clause.strip(), rating
+        if rank == 2:
+            status, reason = "confirmed", "В резюме найдено прямое совпадение по признакам критерия."
+        elif rank == 1:
+            status, reason = "partial", "Найдено связанное упоминание. Проверьте полноту подтверждения."
         else:
-            status, reason, best = "unconfirmed", "Подтверждение в тексте резюме не найдено.", None
+            status, reason = "unconfirmed", "Подтверждение в тексте резюме не найдено."
             if denied:
-                reason = "В резюме указано, что навыка или опыта нет."
+                reason = "Резюме отрицает соответствующий навык или опыт."
         rows.append({"criterion_id": item["id"], "status": status, "reason": reason, "quote": best})
         (gaps if status == "unconfirmed" else matches).append(item["text"])
     return {"criteria_results": rows, "matches": matches, "gaps": gaps,
             "questions": [f"Расскажите про ваш опыт: {text}?" for text in gaps][:5],
-            "summary": "Тестовый режим: оценка по совпадению слов."}
+            "summary": "Деморежим: оценка по текстовым признакам. Проверьте цитаты перед решением."}
 
 
 def suggest(vacancy: str) -> list[dict]:
@@ -78,6 +115,12 @@ def draft(role: str, entries: list[dict], extra: str | None) -> dict:
                            "other": [extra] if extra else []}}
 
 
-def _keywords(text: str) -> list[str]:
-    words = [w.strip(".-") for w in re.findall(r"[\w+#.-]+", text.casefold())]
-    return [w[:6] if len(w) > 6 else w for w in words if len(w) >= 3 and w not in STOP]
+def _technologies(text: str) -> set[str]:
+    return {match.group().casefold().rstrip(".") for match in _TECH.finditer(text)
+            if match.group().casefold().rstrip(".") not in _IGNORED_TECH}
+
+
+def _keywords(text: str) -> set[str]:
+    words = re.findall(r"[а-яё]+", text.casefold())
+    return {word[:6] for word in words if len(word) >= 5 and word not in STOP
+            and not any(word.startswith(prefix) for prefix in _GENERIC)}

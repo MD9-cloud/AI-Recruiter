@@ -26,6 +26,7 @@ class _JobsScreenState extends State<JobsScreen> {
   final _body = TextEditingController();
   final _client = http.Client();
   List<Map<String, dynamic>> _jobs = [];
+  final _editor = GlobalKey();
   Map<String, dynamic>? _selected;
   List<Map<String, dynamic>> _criteria = [];
   bool _dirty = false;
@@ -90,7 +91,7 @@ class _JobsScreenState extends State<JobsScreen> {
   }
 
   Future<void> _openDraft() async {
-    await Navigator.of(context).push<void>(
+    final savedId = await Navigator.of(context).push<int>(
       MaterialPageRoute(
         builder: (_) => VacancyDraftScreen(
           apiBase: widget.apiBase,
@@ -101,7 +102,13 @@ class _JobsScreenState extends State<JobsScreen> {
         ),
       ),
     );
-    if (mounted) await _run(_reload);
+    if (!mounted) return;
+    await _run(() async {
+      await _reload();
+      if (!mounted || savedId == null) return;
+      final job = _jobs.where((job) => job['id'] == savedId).firstOrNull;
+      if (job != null) _select(job, showEditor: true);
+    });
   }
 
   void _downloadDocx(String filename, Uint8List bytes) {
@@ -120,7 +127,7 @@ class _JobsScreenState extends State<JobsScreen> {
     }
   }
 
-  void _select(Map<String, dynamic>? job) {
+  void _select(Map<String, dynamic>? job, {bool showEditor = false}) {
     setState(() {
       _selected = job;
       _dirty = false;
@@ -131,6 +138,16 @@ class _JobsScreenState extends State<JobsScreen> {
       _body.text = (job?['body'] as String?) ?? '';
       _error = null;
     });
+    if (showEditor) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_editor.currentContext case final context?) {
+          Scrollable.ensureVisible(
+            context,
+            duration: const Duration(milliseconds: 220),
+          );
+        }
+      });
+    }
   }
 
   Future<void> _save() => _run(() async {
@@ -217,6 +234,24 @@ class _JobsScreenState extends State<JobsScreen> {
     });
   });
 
+  Future<void> _deleteJob(Map<String, dynamic> job) async {
+    final confirmed = await confirmWorkspaceDeletion(
+      context,
+      title: 'Удалить вакансию «${job['title']}»?',
+      detail: 'Кандидаты и результаты анализа по этой вакансии будут удалены.',
+    );
+    if (!mounted || !confirmed || _busy) return;
+    await _run(() async {
+      final response = await _client
+          .delete(_url("jobs/${job['id']}"), headers: _auth)
+          .timeout(const Duration(seconds: 15));
+      _decode(response.statusCode, utf8.decode(response.bodyBytes));
+      if (!mounted) return;
+      if (_selected?['id'] == job['id']) _select(null);
+      await _reload();
+    });
+  }
+
   Future<void> _suggestCriteria() async {
     final body = _body.text.trim();
     if (body.isEmpty) {
@@ -285,7 +320,7 @@ class _JobsScreenState extends State<JobsScreen> {
                 onChanged: (value) => update(() => text = value),
               ),
               CheckboxListTile(
-                title: const Text('Обязательный'),
+                title: const Text('Обязательное требование'),
                 value: required,
                 onChanged: (value) => update(() {
                   required = value ?? false;
@@ -296,7 +331,10 @@ class _JobsScreenState extends State<JobsScreen> {
                 value: weight,
                 items: [
                   for (var value = 1; value <= 5; value++)
-                    DropdownMenuItem(value: value, child: Text('Вес $value')),
+                    DropdownMenuItem(
+                      value: value,
+                      child: Text('Важность: $value из 5'),
+                    ),
                 ],
                 onChanged: (value) => update(() => weight = value!),
               ),
@@ -343,6 +381,25 @@ class _JobsScreenState extends State<JobsScreen> {
             children: [
               const WorkspaceHeading(title: 'Вакансии'),
               const SizedBox(height: 24),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () => _select(null, showEditor: true),
+                    icon: const Icon(Icons.add),
+                    label: const Text('Новая вакансия'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _busy ? null : _openDraft,
+                    icon: const Icon(Icons.auto_awesome_outlined),
+                    label: const Text('Вакансия из базы знаний'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
               if (_busy) const LinearProgressIndicator(),
               Text(
                 'Сохранённые вакансии',
@@ -358,36 +415,56 @@ class _JobsScreenState extends State<JobsScreen> {
                   child: ListTile(
                     contentPadding: const EdgeInsets.symmetric(horizontal: 16),
                     title: Text(job['title'] as String),
-                    subtitle: Text("Версия ${job['version']}"),
+                    subtitle: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          (job['body'] as String? ?? '').replaceFirst(
+                            RegExp(r'^Описание отдела\s*'),
+                            '',
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          (job['criteria'] as List? ?? []).isEmpty
+                              ? 'Требуется добавить требования'
+                              : 'Готова к анализу',
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    isThreeLine: true,
+                    trailing: IconButton(
+                      tooltip: 'Удалить вакансию',
+                      onPressed: _busy ? null : () => _deleteJob(job),
+                      icon: const Icon(Icons.delete_outline),
+                    ),
                     selected: job['id'] == _selected?['id'],
-                    selectedTileColor: const Color(0xFFE7F4F1),
-                    onTap: _busy ? null : () => _select(job),
+                    selectedTileColor: Theme.of(context)
+                        .colorScheme
+                        .primaryContainer,
+                    onTap: _busy ? null : () => _select(job, showEditor: true),
                   ),
                 ),
-              Wrap(
-                spacing: 12,
-                runSpacing: 8,
-                children: [
-                  TextButton.icon(
-                    onPressed: _busy ? null : () => _select(null),
-                    icon: const Icon(Icons.add),
-                    label: const Text('Новая вакансия'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: _busy ? null : _openDraft,
-                    icon: const Icon(Icons.auto_awesome_outlined),
-                    label: const Text('Черновик из базы знаний'),
-                  ),
-                ],
+              const Divider(height: 32),
+              WorkflowHeading(
+                key: _editor,
+                title: _selected == null
+                    ? 'Новая вакансия'
+                    : 'Редактирование вакансии',
               ),
-              const Divider(),
+              const SizedBox(height: 12),
               TextField(
                 controller: _title,
                 onChanged: (_) => setState(() => _dirty = true),
                 readOnly: _busy,
                 maxLength: 200,
                 decoration: const InputDecoration(
-                  labelText: 'Название должности',
+                  labelText: 'Название вакансии',
                 ),
               ),
               Align(
@@ -395,7 +472,7 @@ class _JobsScreenState extends State<JobsScreen> {
                 child: OutlinedButton.icon(
                   onPressed: _busy ? null : _upload,
                   icon: const Icon(Icons.attach_file),
-                  label: const Text('Загрузить PDF, DOCX или TXT'),
+                  label: const Text('Импортировать описание из файла'),
                 ),
               ),
               const SizedBox(height: 12),
@@ -413,25 +490,35 @@ class _JobsScreenState extends State<JobsScreen> {
               ),
               const SizedBox(height: 24),
               Text(
-                'Критерии вакансии',
+                'Требования к кандидату',
                 style: Theme.of(context).textTheme.titleLarge,
               ),
+              if (_criteria.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    _selected == null ? 'Сначала сохраните вакансию.' : 'Добавьте требования вручную или сгенерируйте их из описания.',
+                  ),
+                ),
               const SizedBox(height: 8),
               Wrap(
                 spacing: 12,
                 runSpacing: 8,
                 children: [
                   OutlinedButton.icon(
-                    onPressed: _busy || _criteria.length >= 50
+                    onPressed:
+                        _busy || _selected == null || _criteria.length >= 50
                         ? null
                         : () => _editCriterion(),
                     icon: const Icon(Icons.add),
-                    label: const Text('Добавить критерий'),
+                    label: const Text('Добавить требование вручную'),
                   ),
-                  TextButton.icon(
-                    onPressed: _busy ? null : _suggestCriteria,
-                    icon: const Icon(Icons.auto_awesome),
-                    label: const Text('Предложить критерии с ИИ'),
+                  OutlinedButton.icon(
+                    onPressed: _busy || _selected == null
+                        ? null
+                        : _suggestCriteria,
+                    icon: const Icon(Icons.auto_awesome_outlined),
+                    label: const Text('Сгенерировать требования из описания'),
                   ),
                 ],
               ),

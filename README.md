@@ -25,3 +25,10 @@ flutter run -d web-server --web-port=53144
 ```
 
 Откройте `http://localhost:53144`. Оставьте предзаполненные данные и нажмите «Анализировать». Ожидаемый результат на контрольном примере — 60%. Чтобы открыть результат повторно, скопируйте полученный ID и воспользуйтесь кнопкой «Открыть сохранённый анализ».
+## Выпуск Recruiter 1.0
+
+Веб-интерфейс публикуется через GitHub Pages из ветки Recruiter-1.0. Python API запускается отдельно на HTTPS-сервере. Dockerfile собирает API на порту 8000. Подключите постоянный том к /data для SQLite.
+
+На сервере настройте RECRUITER_ADMIN_PASSWORD, RECRUITER_AI_URL, RECRUITER_AI_MODEL и RECRUITER_AI_KEY. Используйте URL и ID модели Qwen вашего провайдера. Задайте RECRUITER_ALLOWED_ORIGINS=https://md9-cloud.github.io. При первом запуске пустая БД получает встроенную базу знаний. Создайте рекрутера в кабинете администратора.
+
+В настройках GitHub Actions добавьте переменную RECRUITER_API_BASE_URL с HTTPS-адресом API без завершающего слеша. В Settings → Pages установите источник GitHub Actions. Отправьте изменение в Recruiter-1.0 после настройки. Workflow проверяет доступность API до публикации.

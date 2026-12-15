@@ -82,6 +82,30 @@ class StubMode(Base):
         self.assertEqual(statuses["c3"], "confirmed")
         self.assertEqual(statuses["c4"], "unconfirmed")
 
+    def test_structured_vacancy_and_unrelated_tech_evidence(self):
+        criteria = suggest_criteria(
+            "Описание вакансии\nДелаем портал.\nОбязанности\nРазработка портала.\n"
+            "Обязательные требования\n[Уточните обязательные требования]\n"
+            "Умение писать запросы SQL и работать с PostgreSQL\n"
+            "Опыт разработки на Python от двух лет\n"
+            "Желательные требования\nGit\nУсловия работы\nУдалённо."
+        )
+        self.assertEqual([row["required"] for row in criteria], [True, True, False])
+        resume = "Python-разработчик. Работала с Git."
+        result = analyze_resume(criteria, resume)
+        rows = result["criteria_results"]
+        self.assertEqual([row["status"] for row in rows], ["unconfirmed", "partial", "confirmed"])
+        self.assertIsNone(rows[0]["quote"])
+
+    def test_criterion_weights_follow_duties_and_optionality(self):
+        rows = suggest_criteria(
+            "Обязанности\nРазрабатывать сервисы на FastAPI.\n"
+            "Обязательные требования\nКлючевой навык Python\nFastAPI\nGit\n"
+            "Необязательные требования\nDocker\nОпыт разработки на FastAPI"
+        )
+        self.assertEqual([(row["required"], row["weight"]) for row in rows],
+                         [(True, 5), (True, 4), (True, 3), (False, 1), (False, 2)])
+
     def test_bad_input(self):
         with self.assertRaises(AIModuleError) as ctx:
             analyze_resume([], RESUME)
@@ -94,7 +118,7 @@ class StubMode(Base):
     def test_suggest_and_draft(self):
         criteria = suggest_criteria("Нужен опыт с Python.\n- Docker будет плюсом")
         self.assertEqual([(c["id"], c["required"], c["weight"]) for c in criteria],
-                         [("c1", True, 2), ("c2", False, 1)])
+                         [("c1", True, 3), ("c2", False, 1)])
         draft = draft_vacancy("Python-разработчик", [{"id": 7, "body": "Отдел backend."}], level="Junior")
         self.assertEqual(draft["title"], "Python-разработчик, Junior")
         self.assertEqual(draft["conditions"]["salary"], "[Укажите зарплату]")

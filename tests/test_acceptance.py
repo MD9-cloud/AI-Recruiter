@@ -162,7 +162,7 @@ class Acceptance(unittest.TestCase):
                     }).status_code, 200)
                     other = login(client, "other", "OtherDemoPass2026!")
                     entries = client.get("/api/knowledge", headers=hr).json()
-                    self.assertEqual(len(entries), 5)
+                    self.assertEqual(len(entries), len(storage.SEED))
                     self.assertEqual(client.put("/api/knowledge/1", headers=hr, json={}).status_code, 403)
                     response = client.put("/api/knowledge/1", headers=admin, json={
                         "title": entries[0]["title"], "kind": entries[0]["kind"], "body": entries[0]["body"],
@@ -173,6 +173,11 @@ class Acceptance(unittest.TestCase):
                     }).json()
                     self.assertEqual(draft["sources"], [{"id": 1, "version": 2}])
                     self.assertIn("[Укажите зарплату", draft["body"])
+                    self.assertNotIn("Обязательные требования", draft["body"])
+                    self.assertEqual(client.post("/api/knowledge", headers=admin, json={
+                        "title": "Проверка", "kind": "Обязанности",
+                        "body": "Обязательные требования:\nPython",
+                    }).status_code, 422)
                     export = client.post("/api/docx", headers=hr, json={
                         "title": draft["title"], "body": draft["body"],
                     })

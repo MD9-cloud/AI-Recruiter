@@ -12,8 +12,25 @@ from .storage import DEMO
 MODEL = "Учебные правила" if DEMO else os.getenv("RECRUITER_AI_MODEL", "")
 TEMPLATE = "1"
 STATUSES = {"подтверждено": 1, "частично подтверждено": .5, "не подтверждено": 0}
-SECTIONS = ("Название должности", "Описание отдела", "Обязанности", "Обязательные требования",
-            "Желательные требования", "Условия работы")
+SECTIONS = ("Название должности", "Описание отдела", "Обязанности", "Условия работы")
+_REQUIREMENT_SECTION = re.compile(
+    r"(?im)^\s*[#*•-]*\s*(?:(?:обязательные|желательные)\s+требования|"
+    r"требования(?: к кандидату)?|необходимые навыки|навыки|квалификация)(?:\s*[:—–]|\s*$)"
+)
+
+
+_INLINE_REQUIREMENTS = re.compile(r"\b(?:навыки|требования к кандидату)\s*:", re.I)
+
+
+def has_requirement_section(text):
+    return bool(_REQUIREMENT_SECTION.search(text) or _INLINE_REQUIREMENTS.search(text))
+
+
+def without_requirements(text):
+    # Legacy records may contain an explicit requirements block.
+    section = _REQUIREMENT_SECTION.split(text, maxsplit=1)[0]
+    return _INLINE_REQUIREMENTS.split(section, maxsplit=1)[0].strip()
+
 TIMEOUT = min(60, max(1, float(os.getenv("RECRUITER_AI_TIMEOUT", "60"))))
 PERSONAL = re.compile(r"^\s*(?:фио|имя|фамилия|контакты?|адрес|пол|возраст|дата рождения|национальность|"
                       r"гражданство|религия|семейное положение|фото|телефон|email|e-mail|telegram)\s*[:—]", re.I)
@@ -147,22 +164,29 @@ async def analyze(criteria, original):
 
 
 async def generate(role, level, entries, extra):
+    materials = [{**entry, "body": without_requirements(entry["body"])} for entry in entries]
+    details = without_requirements(extra or "")
     if DEMO:
-        paragraphs = [f"{role}, {level}", "Отдел разработки «АльфаСофт».",
-                      "\n".join(item["body"] for item in entries), "[Уточните обязательные требования]",
-                      "[Уточните желательные требования]", "[Укажите зарплату, график и формат работы]"]
-        if extra:
-            paragraphs[-1] += "\nДополнительные сведения HR: " + extra
-        data = dict(zip(SECTIONS, paragraphs))
+        department, duties, conditions = [
+            "\n".join(entry["body"] for entry in materials if entry["kind"] == kind and entry["body"])
+            for kind in SECTIONS[1:]
+        ]
+        data = dict(zip(SECTIONS, [
+            f"{role}, {level}",
+            department or "[Укажите описание отдела]",
+            duties or "[Укажите обязанности]",
+            "\n".join(filter(None, (conditions, details))) or "[Укажите зарплату, график и формат работы]",
+        ]))
     else:
         data = await ask("Подготовь проект вакансии только по выбранным записям и сведениям HR. "
                          f"Верни объект с ключами {list(SECTIONS)} и строковыми значениями. "
-                         "Недостающие зарплату, график и формат работы по отдельности обозначай полями в квадратных скобках.",
-                         {"role": role, "level": level, "knowledge": entries, "extra": extra})
+                         "Не добавляй требования к кандидату, навыки и квалификацию. "
+                         "Недостающие зарплату, график и формат работы обозначай полями в квадратных скобках.",
+                         {"role": role, "level": level, "knowledge": materials, "extra": details})
     if (not isinstance(data, dict) or set(data) != set(SECTIONS)
             or any(not isinstance(data[key], str) or not data[key].strip() for key in SECTIONS)):
         raise AIError("ИИ вернул неполный проект вакансии.")
-    body = "\n\n".join(f"{key}\n{data[key]}" for key in SECTIONS[1:])
+    body = "\n\n".join(f"{key}\n{without_requirements(data[key])}" for key in SECTIONS[1:])
     if len(body) > 30_000 or len(data[SECTIONS[0]]) > 200:
         raise AIError("Проект вакансии превышает допустимую длину.")
     return {"title": data[SECTIONS[0]], "body": body,
